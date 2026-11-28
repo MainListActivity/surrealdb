@@ -2270,7 +2270,9 @@ jobs:
       # This preflight uses the same baseline, runner and retry policy as the
       # protected candidate gate; it is not release certification.
       - name: Compare with release baseline
-        run: bash scripts/native-quota/check_rocksdb_performance.sh
+        run: |
+          python3 -m unittest scripts/native-quota/test_rocksdb_performance_gate.py
+          bash scripts/native-quota/check_rocksdb_performance.sh
       - name: Upload benchmark evidence
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:

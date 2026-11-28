@@ -168,6 +168,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest scripts/native-quota/test_release_manifest.py
+          python3 -m unittest scripts/native-quota/test_rocksdb_performance_gate.py
           cargo test -p surrealdb-server capability::tests --lib
           jq -e '
             .fork_release == .cli.release
