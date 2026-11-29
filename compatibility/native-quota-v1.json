@@ -34,7 +34,7 @@
   },
   "migration": {
     "capability": "native-quota-v1",
-    "minimum_cli_release": "4.0.1-native-quota.1"
+    "minimum_cli_release": "4.0.1-native-quota.2"
   },
   "release_supply_chain": {
     "candidate_manifest_format": 1,

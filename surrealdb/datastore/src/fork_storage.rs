@@ -23,8 +23,7 @@ pub const CURRENT_FORK_RELEASE: &str = "4.0.1-native-quota.2";
 /// any of them; a release outside the set is rejected. Membership is a
 /// storage-format statement, not permission to mix versions in one datastore or
 /// cluster: that policy stays exact-release-only.
-pub const COMPATIBLE_FORK_RELEASES: &[&str] =
-	&["4.0.1-native-quota.1", "4.0.1-native-quota.2"];
+pub const COMPATIBLE_FORK_RELEASES: &[&str] = &["4.0.1-native-quota.1", "4.0.1-native-quota.2"];
 /// Current structured storage marker format.
 pub const FORK_STORAGE_FORMAT_REVISION: u16 = 1;
 
@@ -202,7 +201,8 @@ mod tests {
 
 	#[test]
 	fn compatible_release_set_matches_the_compatibility_manifest() {
-		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compatibility/native-quota-v1.json");
+		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+			.join("../../compatibility/native-quota-v1.json");
 		let manifest: serde_json::Value =
 			serde_json::from_str(&std::fs::read_to_string(root).unwrap()).unwrap();
 		let listed: Vec<&str> = manifest["mixed_version"]["compatible_fork_releases"]
