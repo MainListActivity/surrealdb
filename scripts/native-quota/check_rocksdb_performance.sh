@@ -18,6 +18,7 @@ jq -e --slurpfile reference "$reference/$manifest" '
 ' "$manifest" >/dev/null
 
 export CARGO_TARGET_DIR="$PWD/target"
+reference_target="$scratch/reference-target"
 evidence="$CARGO_TARGET_DIR/native-quota-performance"
 mkdir -p "$evidence"
 baseline="$evidence/baseline.json"
@@ -30,9 +31,15 @@ jq -n --arg baseline_sha "$reference_sha" --arg candidate_sha "$candidate_sha" \
 benchmark=(cargo bench --locked -p surrealdb-core --bench quota --features kv-rocksdb --)
 (
     cd "$reference"
-    "${benchmark[@]}" --output "$baseline"
+    # The worktrees contain different versions of workspace crates with the
+    # same package names and versions. Never reuse Cargo's build artifacts
+    # between them: that can compile the candidate against the old KVS API.
+    CARGO_TARGET_DIR="$reference_target" "${benchmark[@]}" --output "$baseline"
 )
 test -s "$baseline"
+# Free the baseline build before compiling the candidate on the same runner.
+# The benchmark result is stored outside this temporary target directory.
+CARGO_TARGET_DIR="$reference_target" cargo clean --manifest-path "$reference/Cargo.toml"
 
 for attempt in 1 2 3; do
     log="$scratch/candidate-$attempt.log"
