@@ -102,7 +102,7 @@ async fn unknown_newer_quota_format_fails_closed() {
 }
 
 #[tokio::test]
-async fn older_known_format_requires_migration_and_release_must_match_exactly() {
+async fn older_known_format_requires_migration_and_release_must_be_in_the_compatible_set() {
 	let ds = Datastore::builder().build_with_path("memory").await.unwrap();
 	let mut marker = ForkStorageFormat::current();
 	marker.quota_usage_format_revision = 0;
@@ -125,7 +125,7 @@ async fn older_known_format_requires_migration_and_release_must_match_exactly() 
 
 	let ds = Datastore::builder().build_with_path("memory").await.unwrap();
 	let mut marker = ForkStorageFormat::current();
-	marker.minimum_compatible_fork_release = "4.0.1-native-quota.2".to_owned();
+	marker.minimum_compatible_fork_release = "4.0.1-native-quota.99".to_owned();
 	write_format(&ds, MajorVersion::latest(), Some(marker)).await;
 	let error = ds.check_version().await.unwrap_err();
 	assert!(

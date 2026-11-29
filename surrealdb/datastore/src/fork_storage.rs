@@ -8,14 +8,23 @@ use crate::version::MajorVersion;
 
 /// Stable identifier written into datastores that require the native-quota fork.
 pub const NATIVE_QUOTA_FORK_ID: &str = "mainlistactivity/surrealdb-native-quota";
-/// Exact fork release allowed to open the initial protected storage format.
+/// Fork release written into new datastore markers as the minimum compatible release.
 ///
 /// The public field name remains `minimum_compatible_fork_release` for the
-/// frozen revision-1 marker encoding, but compatibility is intentionally exact
-/// until an explicit cross-release migration protocol exists.
+/// frozen revision-1 marker encoding. The marker is written once at datastore
+/// creation and never rewritten: it names the oldest fork release that may open
+/// the datastore, and stays valid while every release in
+/// [`COMPATIBLE_FORK_RELEASES`] reads the same protected format revisions.
 pub const MINIMUM_COMPATIBLE_FORK_RELEASE: &str = "4.0.1-native-quota.1";
 /// Release identity of this binary for storage compatibility comparisons.
-pub const CURRENT_FORK_RELEASE: &str = "4.0.1-native-quota.1";
+pub const CURRENT_FORK_RELEASE: &str = "4.0.1-native-quota.2";
+/// Fork releases sharing the same protected storage, catalog, and usage format
+/// revisions. A datastore marker naming any of them may be opened by a binary of
+/// any of them; a release outside the set is rejected. Membership is a
+/// storage-format statement, not permission to mix versions in one datastore or
+/// cluster: that policy stays exact-release-only.
+pub const COMPATIBLE_FORK_RELEASES: &[&str] =
+	&["4.0.1-native-quota.1", "4.0.1-native-quota.2"];
 /// Current structured storage marker format.
 pub const FORK_STORAGE_FORMAT_REVISION: u16 = 1;
 
@@ -80,25 +89,18 @@ impl ForkStorageFormat {
 				),
 			});
 		}
-		let required =
-			semver::Version::parse(&self.minimum_compatible_fork_release).map_err(|error| {
-				Error::ForkStorageFormatIncompatible {
-					reason: format!(
-						"invalid minimum compatible fork release '{}': {error}",
-						self.minimum_compatible_fork_release
-					),
-				}
-			})?;
-		let current = semver::Version::parse(CURRENT_FORK_RELEASE).map_err(|error| {
-			Error::ForkStorageFormatIncompatible {
-				reason: format!("invalid current fork release '{CURRENT_FORK_RELEASE}': {error}"),
-			}
-		})?;
-		if current != required {
+		if !COMPATIBLE_FORK_RELEASES.contains(&self.minimum_compatible_fork_release.as_str()) {
 			bail!(Error::ForkStorageFormatIncompatible {
 				reason: format!(
-					"datastore requires exact fork release {} but this binary is {}",
-					self.minimum_compatible_fork_release, CURRENT_FORK_RELEASE
+					"datastore marker release {} is not in this binary's compatible release set",
+					self.minimum_compatible_fork_release
+				),
+			});
+		}
+		if !COMPATIBLE_FORK_RELEASES.contains(&CURRENT_FORK_RELEASE) {
+			bail!(Error::ForkStorageFormatIncompatible {
+				reason: format!(
+					"binary release {CURRENT_FORK_RELEASE} is not in its own compatible release set"
 				),
 			});
 		}
@@ -163,5 +165,53 @@ mod tests {
 		marker.upstream_storage_major = 3;
 		marker.minimum_compatible_fork_release = "3.3.0-native-quota.1".to_owned();
 		assert!(marker.validate().is_err());
+	}
+
+	#[test]
+	fn marker_from_any_compatible_release_opens() {
+		// A datastore written by an older binary in the compatible set (its
+		// marker still names that release) opens when every protected format
+		// revision matches exactly.
+		for release in COMPATIBLE_FORK_RELEASES {
+			let mut marker = ForkStorageFormat::current();
+			marker.minimum_compatible_fork_release = release.to_string();
+			assert!(marker.validate().is_ok(), "marker release {release} must open");
+		}
+	}
+
+	#[test]
+	fn marker_release_outside_the_compatible_set_is_rejected() {
+		for release in ["3.3.0-native-quota.1", "4.0.1-native-quota.3", "4.0.1-native-quota.99"] {
+			let mut marker = ForkStorageFormat::current();
+			marker.minimum_compatible_fork_release = release.to_owned();
+			assert!(marker.validate().is_err(), "marker release {release} must not open");
+		}
+	}
+
+	#[test]
+	fn format_revision_mismatch_rejects_even_inside_the_compatible_set() {
+		let mut marker = ForkStorageFormat::current();
+		marker.minimum_compatible_fork_release = CURRENT_FORK_RELEASE.to_owned();
+		marker.quota_policy_format_revision += 1;
+		assert!(marker.validate().is_err());
+		let mut marker = ForkStorageFormat::current();
+		marker.minimum_compatible_fork_release = CURRENT_FORK_RELEASE.to_owned();
+		marker.format_revision += 1;
+		assert!(marker.validate().is_err());
+	}
+
+	#[test]
+	fn compatible_release_set_matches_the_compatibility_manifest() {
+		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compatibility/native-quota-v1.json");
+		let manifest: serde_json::Value =
+			serde_json::from_str(&std::fs::read_to_string(root).unwrap()).unwrap();
+		let listed: Vec<&str> = manifest["mixed_version"]["compatible_fork_releases"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|item| item.as_str().unwrap())
+			.collect();
+		assert_eq!(listed, COMPATIBLE_FORK_RELEASES);
+		assert_eq!(manifest["fork_release"].as_str().unwrap(), CURRENT_FORK_RELEASE);
 	}
 }
