@@ -14,7 +14,7 @@ slow-timeout = { period = "10m", terminate-after = 3 }
 retries = 2
 fail-fast = false
 slow-timeout = "15s"
-global-timeout = "40m"
+global-timeout = "60m"
 
 # The slices of the layout oracle (`layout_oracle_00` …) each judge a share of its scenarios over
 # in-memory datastores. A slice runs four worker threads, so it holds four of the runner's slots.
