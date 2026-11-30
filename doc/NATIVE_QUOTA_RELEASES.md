@@ -68,9 +68,13 @@ runner with the same workload and thresholds, and retain both reports with
 their source identities. The gate script comes from the workflow revision, so
 the candidate checkout stays at the exact CI-certified source SHA.
 
-Automatic builds use RocksDB. To certify a TiKV variant, manually dispatch the
-candidate workflow from the protected release branch with `backend=tikv` and
-the exact release-line SHA. The TiKV build retains RocksDB support for migration
+Automatic builds use TiKV: production datastores connect through `tikv://`,
+so only a `backend=tikv` image can start in production, and a RocksDB-certified
+image must never be rolled out there. To certify a RocksDB variant for
+migration tooling or single-node use, manually dispatch the candidate workflow
+from the protected release branch with `backend=rocksdb` and
+the exact release-line SHA. Different backends do not share a candidate queue.
+The TiKV build retains RocksDB support for migration
 tools. Its OCI release and SHA tags end in `-tikv`; its stable GitHub release
 also ends in `-tikv` and does not replace the default latest release. The
 signed manifest binds the selected backend. Runtime validation connects only to
