@@ -16,10 +16,10 @@ on:
         type: string
         default: releases/sck-4.0
       backend:
-        description: Production backend to certify in the image
+        description: Production backend to certify in the image. Production datastores connect through tikv://, so production certification requires tikv; rocksdb exists for the migration tooling and single-node use.
         type: choice
         options: [rocksdb, tikv]
-        default: rocksdb
+        default: tikv
 
 concurrency:
   group: native-quota-candidate-${{ github.event.workflow_run.head_sha || inputs.git_ref }}${{ inputs.backend == 'tikv' && '-tikv' || '' }}
