@@ -2874,6 +2874,12 @@ impl Executor {
 				namespace.read_only() && database.read_only()
 			}
 			TopLevelStatement::Ast(TopLevelExpr::Show(_) | TopLevelExpr::Kill(_)) => true,
+			// A live query writes only its node and table registration keys, never
+			// metered data, so it registers while usage maintenance holds the fence,
+			// as KILL removes one. Checking the fence would read the database's
+			// `!qm` key in the registration transaction and make every LIVE conflict
+			// with concurrent metered writes to the same database.
+			TopLevelStatement::Ast(TopLevelExpr::Live(_)) => true,
 			TopLevelStatement::Ast(_)
 			| TopLevelStatement::Plan(_)
 			| TopLevelStatement::Surreal(_) => false,
