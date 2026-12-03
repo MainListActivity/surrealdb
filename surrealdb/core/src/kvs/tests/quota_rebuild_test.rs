@@ -125,7 +125,7 @@ async fn rebuild_if_needed_is_a_ready_noop_and_normal_rebuild_recovers_a_crash()
 
 #[tokio::test]
 async fn live_queries_register_and_kill_while_usage_maintenance_refuses_writes() {
-	let (send, _recv) = crate::channel::bounded(100);
+	let (send, _recv) = async_channel::bounded(100);
 	let ds = Datastore::builder().with_notify(send).build_with_path("memory").await.unwrap();
 	let root = Session::owner();
 	let namespace_owner = Session::for_level(Level::Namespace("tenant".into()), Role::Owner);
