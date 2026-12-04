@@ -7175,10 +7175,6 @@ impl Transaction {
 			}
 		}
 		if let Some(table) = table_definition_at(key) {
-			if !self.quota_catalog_migration.load(Ordering::Relaxed) {
-				self.track_quota_catalog_key(key, table.0, table.1, &table.2, true, val.is_none())
-					.await?;
-			}
 			let read;
 			let prior = match prior {
 				Some(held) => held,
@@ -7187,6 +7183,16 @@ impl Transaction {
 					read.as_deref()
 				}
 			};
+			// A live query's registration rewrites the definition only to move its
+			// live-query cache stamp, which no quota counts. Tracking it would take the
+			// database's usage fence for update, so every registration would conflict
+			// with every metered write to the database.
+			if !self.quota_catalog_migration.load(Ordering::Relaxed)
+				&& !rewrites_only_live_cache_stamp(prior, val)
+			{
+				self.track_quota_catalog_key(key, table.0, table.1, &table.2, true, val.is_none())
+					.await?;
+			}
 			let stamped = {
 				let stamped = self.stamped_tables.lock();
 				!stamped.is_empty() && stamped.contains_key(&table)
@@ -17103,6 +17109,22 @@ struct TableChange {
 	stamped: bool,
 	/// How the write changed what the key held.
 	change: TableDefinitionChange,
+}
+
+/// Whether a table definition write from `prior` to `val` changes nothing but the live-query
+/// cache stamp. Bytes that do not decode are never such a rewrite.
+fn rewrites_only_live_cache_stamp(prior: Option<&[u8]>, val: Option<&[u8]>) -> bool {
+	let (Some(prior), Some(val)) = (prior, val) else {
+		return false;
+	};
+	let (Ok(old), Ok(mut new)) = (
+		StoredTableDefinition::kv_decode_value(prior, ()),
+		StoredTableDefinition::kv_decode_value(val, ()),
+	) else {
+		return false;
+	};
+	new.cache_lives_ts = old.cache_lives_ts;
+	old == new
 }
 
 /// How a write changed a table's definition key.
