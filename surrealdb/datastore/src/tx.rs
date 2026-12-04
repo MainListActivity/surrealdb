@@ -654,6 +654,7 @@ pub struct Transaction {
 	/// datastore builder.
 	observer: Arc<dyn ExecutionObserver>,
 	pub(crate) quota_state: Mutex<Box<QuotaTransactionState>>,
+	pub(crate) quota_write_fence_drain: bool,
 	pending_quota_events: Mutex<Vec<QuotaEvent>>,
 	quota_event_savepoints: Mutex<Vec<usize>>,
 	/// Per-transaction KV operation counters, updated by the wrapper methods
@@ -2421,6 +2422,7 @@ impl Transaction {
 			started_at: Instant::now(),
 			observer,
 			quota_state: Mutex::new(Box::default()),
+			quota_write_fence_drain: config.quota_write_fence_drain,
 			pending_quota_events: Mutex::new(Vec::new()),
 			quota_event_savepoints: Mutex::new(Vec::new()),
 			metrics: TransactionMetrics::new(),
@@ -11088,6 +11090,7 @@ impl Transaction {
 			started_at: Instant::now(),
 			observer: Arc::new(surrealdb_observe::NoopObserver),
 			quota_state: Mutex::new(Box::default()),
+			quota_write_fence_drain: self.quota_write_fence_drain,
 			pending_quota_events: Mutex::new(Vec::new()),
 			quota_event_savepoints: Mutex::new(Vec::new()),
 			metrics: TransactionMetrics::new(),

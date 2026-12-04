@@ -2816,6 +2816,38 @@ impl Datastore {
 		Ok(())
 	}
 
+	pub(crate) async fn compact_quota_records(&self, canceller: &CancellationToken) -> Result<()> {
+		use crate::catalog::providers::{DatabaseProvider, NamespaceProvider};
+
+		if !self.transaction_factory().quota_write_fence_drain() || self.is_read_only() {
+			return Ok(());
+		}
+		let read = self.transaction(Read).await?;
+		if read.shared_locked_reads() {
+			return read.cancel().await;
+		}
+		let mut databases = Vec::new();
+		for ns in catch!(read, read.all_ns(None).await).iter() {
+			for db in catch!(read, read.all_db(ns.namespace_id, None).await).iter() {
+				databases.push((db.namespace_id, db.database_id));
+			}
+		}
+		read.cancel().await?;
+		for (ns, db) in databases {
+			if canceller.is_cancelled() {
+				break;
+			}
+			let txn = self.transaction(Write).await?;
+			catch!(txn, txn.quota_usage(ns, db).compact_record_deltas().await);
+			if let Err(error) = txn.commit().await
+				&& !surrealdb_datastore::is_retryable_transaction_conflict(&error)
+			{
+				return Err(error);
+			}
+		}
+		Ok(())
+	}
+
 	/// Finds the first `DEFINE MODEL` definition in the datastore, as the error that refuses it.
 	async fn first_stored_model(txn: &Transaction) -> Result<Option<DatastoreError>> {
 		use crate::catalog::providers::{DatabaseProvider, NamespaceProvider};

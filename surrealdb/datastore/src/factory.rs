@@ -498,6 +498,10 @@ impl TransactionFactory {
 		self.triggers.live_writes()
 	}
 
+	pub fn quota_write_fence_drain(&self) -> bool {
+		self.config.quota_write_fence_drain
+	}
+
 	/// Count a wait for older write transactions on `tables`, the tables of the builds it lets
 	/// read, or on every table for `None`, that is about to begin, for as long as the returned
 	/// guard lives ([`crate::triggers::LiveWrites::begin_wait`]). A wait that cannot tell which

@@ -208,6 +208,8 @@ pub enum Job {
 	LiveQueryGc,
 	/// Destroy data left behind by `REMOVE NAMESPACE/DATABASE/INDEX`.
 	ReclaimTombstones,
+	/// Fold committed record quota deltas into snapshot balances.
+	QuotaRecordCompaction,
 	/// Adopt index builds stranded by a crashed or expired owner node.
 	ResumeIndexBuilds,
 	/// Purge expired durable RPC sessions.
@@ -226,7 +228,7 @@ impl Job {
 	/// Every variant. A new variant belongs here and in exactly one of
 	/// [`Self::DEDICATED`], [`Self::MAINTENANCE`] or [`Self::SWEEP`].
 	#[cfg(test)]
-	const ALL: [Self; 18] = [
+	const ALL: [Self; 19] = [
 		Self::Heartbeat,
 		Self::EventProcessing,
 		Self::EventAdoption,
@@ -239,6 +241,7 @@ impl Job {
 		Self::ChangefeedGc,
 		Self::LiveQueryGc,
 		Self::ReclaimTombstones,
+		Self::QuotaRecordCompaction,
 		Self::ResumeIndexBuilds,
 		Self::RpcSessionGc,
 		Self::MvccGc,
@@ -296,8 +299,9 @@ impl Job {
 	/// cluster whose duration the engine does not control. None of them belongs
 	/// alongside the jobs whose pass length follows the catalog; they share a
 	/// task with each other instead.
-	const SWEEP: [Self; 5] = [
+	const SWEEP: [Self; 6] = [
 		Self::ReclaimTombstones,
+		Self::QuotaRecordCompaction,
 		Self::RpcSessionGc,
 		Self::EventAdoption,
 		Self::MvccGc,
@@ -319,6 +323,7 @@ impl Job {
 			Self::ChangefeedGc => "changefeed garbage collection",
 			Self::LiveQueryGc => "live-query event garbage collection",
 			Self::ReclaimTombstones => "tombstone reclaim",
+			Self::QuotaRecordCompaction => "quota record compaction",
 			Self::ResumeIndexBuilds => "stalled index build recovery",
 			Self::RpcSessionGc => "expired RPC session purge",
 			Self::MvccGc => "MVCC GC",
@@ -344,6 +349,7 @@ impl Job {
 			Self::ChangefeedGc => "changefeed_gc",
 			Self::LiveQueryGc => "live_query_gc",
 			Self::ReclaimTombstones => "reclaim_tombstones",
+			Self::QuotaRecordCompaction => "quota_record_compaction",
 			Self::ResumeIndexBuilds => "resume_index_builds",
 			Self::RpcSessionGc => "rpc_session_gc",
 			Self::MvccGc => "tikv_gc",
@@ -367,6 +373,7 @@ impl Job {
 			Self::ChangefeedGc => opts.changefeed_gc_interval,
 			Self::LiveQueryGc => opts.live_query_gc_interval,
 			Self::ReclaimTombstones => opts.reclaim_interval,
+			Self::QuotaRecordCompaction => opts.reclaim_interval,
 			Self::ResumeIndexBuilds => opts.index_build_resume_interval,
 			Self::RpcSessionGc => opts.rpc_session_gc_interval,
 			Self::MvccGc => opts.mvcc_gc_interval,
@@ -400,6 +407,7 @@ impl Job {
 			| Self::MvccGc
 			| Self::LockCleanup
 			| Self::DiskannWriterLeases
+			| Self::QuotaRecordCompaction
 			| Self::SystemMetricsRefresh => TaskLeaseState::NotLeased,
 		}
 	}
@@ -466,6 +474,7 @@ async fn run_job(
 			)
 			.await
 		}
+		Job::QuotaRecordCompaction => unleased(dbs.compact_quota_records(canceller).await),
 		Job::ResumeIndexBuilds => {
 			dbs.resume_stalled_index_builds(opts.index_build_resume_interval, canceller.clone())
 				.await

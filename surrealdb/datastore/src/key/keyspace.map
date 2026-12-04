@@ -110,6 +110,9 @@ Generated from the `keyspace!` schema; do not edit by hand.
 /*{ns}*{db}!qu{epoch}!tb{generation}{rule}                                                        QuotaTableBucketKey ->  u64
 /*{ns}*{db}!qu{epoch}!fd{table}                                                                    QuotaFieldUsageKey ->  u64
 /*{ns}*{db}!qu{epoch}!rc{table}                                                                   QuotaRecordUsageKey ->  u64
+/*{ns}*{db}!qu{epoch}!rb{table}                                                                 QuotaRecordBalanceKey ->  Vec<u8>
+/*{ns}*{db}!qu{epoch}!rd{table}{generation}                                                 QuotaRecordDeltaGroupRoot ->  (subtree)
+/*{ns}*{db}!qu{epoch}!rd{table}{generation}{uid}                                                  QuotaRecordDeltaKey ->  Vec<u8>
 /*{ns}*{db}!tb{tb}                                                                                           TableKey ->  surrealdb_catalog::StoredTableDefinition
 /*{ns}*{db}!tb                                                                                            TablePrefix ->  (range)
 /*{ns}*{db}!us{user}                                                                                        DbUserKey ->  surrealdb_catalog::UserDefinition

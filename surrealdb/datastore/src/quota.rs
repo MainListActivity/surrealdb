@@ -9,6 +9,7 @@ use surrealdb_catalog::{Error, QuotaExceededError, QuotaViolation};
 use surrealdb_collections::map;
 use surrealdb_kvs::key::{AnyRange, KVKey, KVKeyDecode, KVSubspace, Resumable};
 use surrealdb_kvs::value::KVValue;
+use uuid::Uuid;
 
 use super::Transaction;
 use crate::NORMAL_BATCH_SIZE;
@@ -20,7 +21,8 @@ use crate::catalog::{
 };
 use crate::key::schema::{
 	QuotaEpochRoot, QuotaFieldUsageKey as QuotaFieldUsage, QuotaGenerationKey as Qg,
-	QuotaLatestChangeKey as Ql, QuotaRecordUsageKey as QuotaRecordUsage,
+	QuotaLatestChangeKey as Ql, QuotaRecordBalanceKey, QuotaRecordDeltaGroupRoot,
+	QuotaRecordDeltaKey, QuotaRecordUsageKey as QuotaRecordUsage,
 	QuotaTableBucketKey as QuotaTableBucket, QuotaUsageMetaKey as Qm, TablePrefix,
 };
 #[cfg(any(test, feature = "test-hooks"))]
@@ -304,6 +306,9 @@ impl Transaction {
 			ns,
 			db,
 		};
+		if self.uses_quota_write_drain() {
+			return Ok(());
+		}
 		if shared {
 			// A locked read fences concurrent policy changes without writing a
 			// new generation into this transaction's own snapshot.
@@ -381,6 +386,11 @@ impl Transaction {
 			ns,
 			db,
 		}
+	}
+
+	/// Whether quota maintenance drains old writes instead of using shared locks.
+	pub fn uses_quota_write_drain(&self) -> bool {
+		self.quota_write_fence_drain && !self.shared_locked_reads()
 	}
 
 	/// Resolve all transaction-local quota intents and stage one conditional
@@ -498,25 +508,27 @@ impl Transaction {
 		maybe_inject_quota_fault(QuotaFaultSite::BeforeCounterWrite, self.sequences().node_id())?;
 		let mut violations = Vec::new();
 		let mut violations_truncated = false;
+		let mut delta_id = None;
 
 		for ((ns, db), bound) in &snapshot.databases {
 			let facade = self.quota_usage(*ns, *db);
-			// Reassert both observed fences. A concurrent usage rebuild or policy
-			// generation switch must make this business transaction conflict.
 			facade.reassert_meta(&bound.meta).await?;
 			let epoch = bound.meta.active_epoch.ok_or_else(|| Error::QuotaUsageInvalid {
 				reason: "ready quota usage metadata has no active epoch".to_owned(),
 			})?;
-			let generation_key = Qg {
-				ns: *ns,
-				db: *db,
-			};
-			match bound.observed_generation {
-				Some(generation) => {
-					self.put_compare_key(&generation_key, &generation, Some(&generation)).await?;
-				}
-				None => {
-					self.put_compare_key(&generation_key, &0, None).await?;
+			if !self.uses_quota_write_drain() {
+				let generation_key = Qg {
+					ns: *ns,
+					db: *db,
+				};
+				match bound.observed_generation {
+					Some(generation) => {
+						self.put_compare_key(&generation_key, &generation, Some(&generation))
+							.await?;
+					}
+					None => {
+						self.put_compare_key(&generation_key, &0, None).await?;
+					}
 				}
 			}
 
@@ -655,6 +667,10 @@ impl Transaction {
 				)
 				.collect::<BTreeSet<_>>();
 			for table in record_tables {
+				let rule = bound
+					.policy
+					.as_deref()
+					.and_then(|policy| effective_record_rule(policy, &table));
 				let delta =
 					snapshot.record_deltas.get(&(*ns, *db, table.clone())).copied().unwrap_or(0);
 				let reset = snapshot.reset_tables.contains(&(*ns, *db, table.clone()));
@@ -664,6 +680,27 @@ impl Transaction {
 					epoch,
 					table: Cow::Borrowed(&table),
 				};
+				if self.uses_quota_write_drain() && !finite_record_rule(rule.as_ref()) {
+					let generation = bound.observed_generation.unwrap_or_default();
+					if reset {
+						facade.reset_record_balance(&table, epoch, generation).await?;
+					}
+					if delta != 0 {
+						self.put_key(
+							&QuotaRecordDeltaKey {
+								ns: *ns,
+								db: *db,
+								epoch,
+								table: Cow::Borrowed(&table),
+								generation,
+								uid: *delta_id.get_or_insert_with(Uuid::now_v7),
+							},
+							&delta.to_be_bytes().to_vec(),
+						)
+						.await?;
+					}
+					continue;
+				}
 				let current = self.get_key(&key, None).await?;
 				let current_value = current.unwrap_or(0);
 				let projected = project_counter(
@@ -675,9 +712,7 @@ impl Transaction {
 					delta,
 				)?;
 				let effective_delta = i128::from(projected) - i128::from(current_value);
-				if let Some((rule, limit)) =
-					bound.policy.as_deref().and_then(|policy| effective_record_rule(policy, &table))
-				{
+				if let Some((rule, limit)) = rule {
 					push_violation(
 						&mut violations,
 						&mut violations_truncated,
@@ -693,7 +728,7 @@ impl Transaction {
 					);
 				}
 				if projected == 0 {
-					if current.is_some() {
+					if current.is_some() || (reset && self.uses_quota_write_drain()) {
 						self.del_compare_key(&key, current.as_ref()).await?;
 					}
 				} else {
@@ -805,20 +840,7 @@ impl Transaction {
 			// RecordKey. Layout generations live inside its value, while graph,
 			// view-state and layout metadata live outside this typed prefix.
 			// Lightweight relations are rejected above: they have no record key.
-			let records = crate::key::schema::RecordPrefix {
-				ns,
-				db,
-				tb: Cow::Borrowed(&table.name),
-			}
-			.range()?;
-			let record_count = u64::try_from(self.count(records, None).await?).map_err(|_| {
-				Error::QuotaUsageInvalid {
-					reason: format!(
-						"record count for table '{}' does not fit in rebuild counter",
-						table.name
-					),
-				}
-			})?;
+			let record_count = self.quota_usage(ns, db).count_record_keys(&table.name).await?;
 			scan.records =
 				scan.records.checked_add(record_count).ok_or_else(|| Error::QuotaUsageInvalid {
 					reason: "quota rebuild record scan count overflow".to_owned(),
@@ -894,6 +916,155 @@ impl QuotaTransaction<'_> {
 			self.set_staged_record_count(table, *count).await?;
 		}
 		Ok(())
+	}
+
+	/// Materialize the old generation before changing the effective rules.
+	pub async fn fold_policy_record_counts(&self, generation: u64) -> Result<()> {
+		if !self.tx.uses_quota_write_drain() {
+			return Ok(());
+		}
+		let _unguarded = self.tx.unguard_writes();
+		let epoch = self.active_epoch_for_update().await?;
+		for table in self.tx.all_tb(self.ns, self.db, None).await?.iter() {
+			self.fold_record_deltas(&table.name, epoch, generation, true).await?;
+		}
+		Ok(())
+	}
+
+	/// Fold a bounded page per table without changing the usage visible to a snapshot.
+	pub async fn compact_record_deltas(&self) -> Result<()> {
+		if !self.tx.uses_quota_write_drain() {
+			return Ok(());
+		}
+		let _unguarded = self.tx.unguard_writes();
+		let meta = self.meta().await?;
+		let Some(epoch) = meta.active_epoch.filter(|_| meta.state == QuotaUsageState::Ready) else {
+			return Ok(());
+		};
+		let generation = self
+			.tx
+			.get_key(
+				&Qg {
+					ns: self.ns,
+					db: self.db,
+				},
+				None,
+			)
+			.await?
+			.unwrap_or_default();
+		let mut changed = false;
+		for table in self.tx.all_tb(self.ns, self.db, None).await?.iter() {
+			changed |= self.fold_record_deltas(&table.name, epoch, generation, false).await?;
+		}
+		if changed {
+			self.tx
+				.put_compare_key(
+					&Qm {
+						ns: self.ns,
+						db: self.db,
+					},
+					&meta,
+					Some(&meta),
+				)
+				.await?;
+		}
+		Ok(())
+	}
+
+	fn record_balance_key<'a>(
+		&self,
+		table: &'a TableName,
+		epoch: u64,
+	) -> QuotaRecordBalanceKey<'a> {
+		QuotaRecordBalanceKey {
+			ns: self.ns,
+			db: self.db,
+			epoch,
+			table: Cow::Borrowed(table),
+		}
+	}
+
+	fn record_delta_prefix<'a>(
+		&self,
+		table: &'a TableName,
+		epoch: u64,
+		generation: u64,
+	) -> QuotaRecordDeltaGroupRoot<'a> {
+		QuotaRecordDeltaGroupRoot {
+			ns: self.ns,
+			db: self.db,
+			epoch,
+			table: Cow::Borrowed(table),
+			generation,
+		}
+	}
+
+	async fn reset_record_balance(
+		&self,
+		table: &TableName,
+		epoch: u64,
+		generation: u64,
+	) -> Result<()> {
+		self.tx.delr(self.record_delta_prefix(table, epoch, generation).range()?).await?;
+		self.tx.del_key(&self.record_balance_key(table, epoch)).await?;
+		self.tx
+			.del_key(&QuotaRecordUsage {
+				ns: self.ns,
+				db: self.db,
+				epoch,
+				table: Cow::Borrowed(table),
+			})
+			.await
+	}
+
+	async fn fold_record_deltas(
+		&self,
+		table: &TableName,
+		epoch: u64,
+		generation: u64,
+		finalize: bool,
+	) -> Result<bool> {
+		let range = self.record_delta_prefix(table, epoch, generation).range()?;
+		let rows = if finalize {
+			self.tx.getr_raw(range, None).await?
+		} else {
+			self.tx.batch_keys_vals_raw(range, NORMAL_BATCH_SIZE, None).await?.result
+		};
+		let balance_key = self.record_balance_key(table, epoch);
+		let old = self.tx.get_key(&balance_key, None).await?;
+		if rows.is_empty() && (!finalize || old.is_none()) {
+			return Ok(false);
+		}
+		let base_key = QuotaRecordUsage {
+			ns: self.ns,
+			db: self.db,
+			epoch,
+			table: Cow::Borrowed(table),
+		};
+		let mut balance = match old.as_deref() {
+			Some(value) => decode_record_delta(value)?,
+			None => i128::from(self.tx.get_key(&base_key, None).await?.unwrap_or_default()),
+		};
+		for (key, value) in rows {
+			balance = add_record_delta(balance, decode_record_delta(&value)?)?;
+			self.tx.del_key(&QuotaRecordDeltaKey::decode_key(&key)?).await?;
+		}
+		if finalize {
+			let count = project_counter(0, balance)?;
+			self.tx.del_compare_key(&balance_key, old.as_ref()).await?;
+			if count == 0 {
+				self.tx.del_key(&base_key).await?;
+			} else {
+				self.tx.set_key(&base_key, &count).await?;
+			}
+		} else {
+			// A bounded page is not necessarily in commit order; its intermediate
+			// balance can be negative even though the full snapshot count cannot.
+			self.tx
+				.put_compare_key(&balance_key, &balance.to_be_bytes().to_vec(), old.as_ref())
+				.await?;
+		}
+		Ok(true)
 	}
 
 	async fn info_usage(
@@ -1146,14 +1317,10 @@ impl QuotaTransaction<'_> {
 		Ok(meta)
 	}
 
-	/// Reassert observed metadata so this transaction conflicts with a
-	/// concurrent maintenance-state transition at commit time.
+	/// A writer using only its snapshot must end before a rebuild scans, or its
+	/// writes can be missed by the scan while its deltas land in the retired epoch.
 	async fn reassert_meta(&self, meta: &QuotaUsageMeta) -> Result<()> {
 		let _unguarded = self.tx.unguard_writes();
-		// A shared conflict-tracked read prevents a concurrent rebuild from
-		// committing unnoticed without making unrelated writers conflict with
-		// each other. Backends with exclusive locked reads retain the existing
-		// compare-and-write fence.
 		if self.tx.shared_locked_reads() {
 			let observed = self
 				.tx
@@ -1163,6 +1330,12 @@ impl QuotaTransaction<'_> {
 				})
 				.await?;
 			if observed.as_ref() != Some(meta) {
+				bail!(Error::QuotaConflict);
+			}
+			return Ok(());
+		}
+		if self.tx.quota_write_fence_drain && meta.state == QuotaUsageState::Ready {
+			if self.stored_meta().await?.as_ref() != Some(meta) {
 				bail!(Error::QuotaConflict);
 			}
 			return Ok(());
@@ -1207,6 +1380,26 @@ impl QuotaTransaction<'_> {
 		meta.validate()?;
 		self.tx.put_compare_key(&key, &meta, current.as_ref()).await?;
 		Ok(staged_epoch)
+	}
+
+	/// Release a drained policy fence in the transaction that installs the policy.
+	pub async fn finish_policy_fence(&self, token: u64) -> Result<()> {
+		let _unguarded = self.tx.unguard_writes();
+		let key = Qm {
+			ns: self.ns,
+			db: self.db,
+		};
+		let current = self.meta().await?;
+		if current.state != QuotaUsageState::Rebuilding || current.staged_epoch != Some(token) {
+			bail!(Error::QuotaConflict);
+		}
+		let ready = QuotaUsageMeta {
+			state: QuotaUsageState::Ready,
+			staged_epoch: None,
+			..current.clone()
+		};
+		ready.validate()?;
+		self.tx.put_compare_key(&key, &ready, Some(&current)).await
 	}
 
 	/// Persist the read-only fence before a raw restore, prefix copy, or offline mutation begins.
@@ -1539,7 +1732,56 @@ impl QuotaTransaction<'_> {
 	/// Return the active record count for a physical table.
 	pub async fn record_count(&self, table: &TableName) -> Result<u64> {
 		let epoch = self.active_epoch_for_read().await?;
-		let stored = self
+		let snapshot = self.tx.projected_quota_snapshot().await?;
+		let key = (self.ns, self.db, table.clone());
+		let delta = snapshot.record_deltas.get(&key).copied().unwrap_or(0);
+		if snapshot.reset_tables.contains(&key) {
+			return project_counter(0, delta);
+		}
+		if self.tx.uses_quota_write_drain() {
+			let policy = self.tx.get_db_quota(self.ns, self.db, None).await?;
+			let rule = policy.as_deref().and_then(|policy| effective_record_rule(policy, table));
+			if !finite_record_rule(rule.as_ref()) {
+				let generation = self
+					.tx
+					.get_key(
+						&Qg {
+							ns: self.ns,
+							db: self.db,
+						},
+						None,
+					)
+					.await?
+					.unwrap_or_default();
+				let mut balance =
+					match self.tx.get_key(&self.record_balance_key(table, epoch), None).await? {
+						Some(balance) => decode_record_delta(&balance)?,
+						None => i128::from(self.stored_record_count(table, epoch).await?),
+					};
+				let mut next = Some(self.record_delta_prefix(table, epoch, generation).range()?);
+				while let Some(range) = next {
+					let batch =
+						self.tx.batch_keys_vals_raw(range.clone(), NORMAL_BATCH_SIZE, None).await?;
+					next = if batch.next.is_some() {
+						batch
+							.result
+							.last()
+							.map(|(key, _)| range.resume_after(key, crate::Direction::Forward))
+					} else {
+						None
+					};
+					for (_, value) in batch.result {
+						balance = add_record_delta(balance, decode_record_delta(&value)?)?;
+					}
+				}
+				return project_counter(0, add_record_delta(balance, delta)?);
+			}
+		}
+		project_counter(self.stored_record_count(table, epoch).await?, delta)
+	}
+
+	async fn stored_record_count(&self, table: &TableName, epoch: u64) -> Result<u64> {
+		Ok(self
 			.tx
 			.get_key(
 				&QuotaRecordUsage {
@@ -1551,15 +1793,22 @@ impl QuotaTransaction<'_> {
 				None,
 			)
 			.await?
-			.unwrap_or(0);
-		let snapshot = self.tx.projected_quota_snapshot().await?;
-		let key = (self.ns, self.db, table.clone());
-		let base = if snapshot.reset_tables.contains(&key) {
-			0
-		} else {
-			stored
-		};
-		project_counter(base, snapshot.record_deltas.get(&key).copied().unwrap_or(0))
+			.unwrap_or(0))
+	}
+
+	async fn count_record_keys(&self, table: &TableName) -> Result<u64> {
+		let range = crate::key::schema::RecordPrefix {
+			ns: self.ns,
+			db: self.db,
+			tb: Cow::Borrowed(table),
+		}
+		.range()?;
+		u64::try_from(self.tx.count(range, None).await?).map_err(|_| {
+			Error::QuotaUsageInvalid {
+				reason: format!("record count for table '{table}' does not fit in quota counter"),
+			}
+			.into()
+		})
 	}
 
 	/// Increment the active record count in this transaction.
@@ -1950,6 +2199,26 @@ fn effective_record_rule(
 		regex_finite
 			.map(|(id, limit)| (id.to_owned(), QuotaLimit::Finite(limit)))
 			.or_else(|| regex_unlimited.map(|id| (id.to_owned(), QuotaLimit::Unlimited)))
+	})
+}
+
+fn finite_record_rule(rule: Option<&(String, QuotaLimit)>) -> bool {
+	matches!(rule, Some((_, QuotaLimit::Finite(_))))
+}
+
+fn decode_record_delta(bytes: &[u8]) -> Result<i128> {
+	let bytes = bytes.try_into().map_err(|_| Error::QuotaUsageInvalid {
+		reason: "invalid record quota balance or delta encoding".to_owned(),
+	})?;
+	Ok(i128::from_be_bytes(bytes))
+}
+
+fn add_record_delta(balance: i128, delta: i128) -> Result<i128> {
+	balance.checked_add(delta).ok_or_else(|| {
+		Error::QuotaUsageInvalid {
+			reason: "record quota balance overflow".to_owned(),
+		}
+		.into()
 	})
 }
 

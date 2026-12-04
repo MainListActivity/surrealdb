@@ -44,3 +44,50 @@ The local TiKV tests use an independently created three-node TiKV 8.5.6 API1
 cluster with loopback-only published endpoints. Destructive quota tests require
 both explicit opt-in and the exact loopback PD endpoint. They must not be
 repointed at a deployed store.
+
+## Optional write drain for quota maintenance
+
+`SURREAL_QUOTA_WRITE_FENCE_DRAIN=true` removes per-database quota metadata
+and policy-generation writes from business transactions on backends without
+shared locked reads, such as TiKV. The server reads it at startup; it defaults
+to false.
+
+Enable it only after every node writing the store runs a release that supports
+this usage mode and participates in the write barrier. All nodes that serve
+quota reads, business writes, or quota maintenance must use the same setting.
+Never mix this mode with a node that uses only the legacy counters or that
+changes quota policies without a drain. On a shared store, writer nodes must
+register and run the node heartbeat and write-barrier responder before serving
+writes.
+
+On these backends, run `DEFINE QUOTA`, `ALTER QUOTA`, `REMOVE QUOTA`, and
+`REBUILD QUOTA` as standalone statements with inert database operands. Each
+commits a fence on the target database and drains older writers across the
+store. A policy change folds the previous generation's record deltas into
+exact base counters in the drained snapshot and releases the fence atomically
+with the new policy generation. A rebuild derives new base counters from the
+fenced physical scan, validates them, and activates a new usage epoch; the
+retired epoch's counters and deltas are not included. If
+the drain fails, writes to the target database stay refused until a rebuild
+succeeds.
+
+For a table without an effective finite record rule, a write transaction
+appends signed record-count deltas to unique keys scoped by table, usage
+epoch, and policy generation. A quota read sums the base and remaining deltas
+in one transaction snapshot and includes its own unflushed changes. The
+maintenance worker compacts a page of committed deltas per table, atomically
+updating the base and deleting the corresponding delta keys. An older
+snapshot sees the old base and its deltas; a newer snapshot sees the
+compacted base and only the remaining deltas. Usage reads scan delta keys,
+not record keys. When maintenance is disabled or trails the write rate, its
+backlog increases the cost of reads but does not make them stale. A finite record rule still
+uses a compare-written per-table counter to enforce exact admission, so writes
+changing usage for the same capped table can conflict even if the records differ.
+Field counters and table-rule buckets still serialize writes that change the
+same bucket. Deleting an unmapped record guards its own doc-ID mapping against
+a concurrent graph fold rather than locking the table definition.
+
+To disable this mode or roll back to a release that does not support it, first
+stop business writes throughout the store. With the mode still enabled, rebuild
+quota for each affected database (not `IF NEEDED`) to materialize its current
+record counts. Then switch all nodes and resume traffic.
