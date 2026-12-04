@@ -60,6 +60,14 @@ use crate::val::{Value, convert_result_rows_to_public, convert_value_to_public_v
 
 const TARGET: &str = "surrealdb::core::dbs";
 
+tokio::task_local! {
+	static STANDALONE_QUOTA_MAINTENANCE: ();
+}
+
+pub(crate) fn in_standalone_quota_maintenance() -> bool {
+	STANDALONE_QUOTA_MAINTENANCE.try_with(|_| ()).is_ok()
+}
+
 /// How many times a statement run in a transaction of its own runs, the first
 /// attempt included, when it loses a retryable transaction conflict. A conflict
 /// means the attempt's writes did not apply, so running the statement again is
@@ -3535,7 +3543,7 @@ impl Executor {
 		// transaction to open is known without building the expression tree.
 		let transaction_type = if stmt.read_only()
 			|| (kvs.transaction_factory().quota_write_fence_drain()
-				&& stmt.quota_rebuild_has_inert_operand())
+				&& stmt.quota_maintenance_has_inert_operand())
 		{
 			TransactionType::Read
 		} else {
@@ -3902,16 +3910,23 @@ impl Executor {
 			kvs.live_query_broker(),
 		);
 
+		let quota_maintenance = matches!(transaction_type, TransactionType::Read)
+			&& kvs.transaction_factory().quota_write_fence_drain()
+			&& stmt.quota_maintenance_has_inert_operand();
 		// The run is boxed so that this future, which also awaits the commit and the
 		// cancel, does not hold it inline.
+		let execute = async {
+			let run = Box::pin(self.execute_plan_in_transaction(Arc::clone(&txn), start, stmt));
+			if quota_maintenance {
+				STANDALONE_QUOTA_MAINTENANCE.scope((), run).await
+			} else {
+				run.await
+			}
+		};
 		let exec_result = match *budget {
 			Some(left) => {
 				let executing = Instant::now();
-				let res = common::time::timeout(
-					left,
-					Box::pin(self.execute_plan_in_transaction(Arc::clone(&txn), start, stmt)),
-				)
-				.await;
+				let res = common::time::timeout(left, execute).await;
 				*budget = Some(left.saturating_sub(executing.elapsed()));
 				match res {
 					Ok(res) => res,
@@ -3922,7 +3937,7 @@ impl Executor {
 					}
 				}
 			}
-			None => Box::pin(self.execute_plan_in_transaction(Arc::clone(&txn), start, stmt)).await,
+			None => execute.await,
 		};
 
 		match exec_result {

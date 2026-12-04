@@ -198,6 +198,30 @@ mod tikv {
 		quota_backend_contract::independent_writes_on_quota_metadata(new_ds, true).await;
 	}
 
+	#[tokio::test]
+	async fn quota_same_table_creates_and_deletes_do_not_conflict() {
+		reset_store().await;
+		quota_backend_contract::independent_record_creates_and_deletes(|id| open(id, true)).await;
+	}
+
+	#[tokio::test]
+	async fn quota_policy_change_drains_old_generation() {
+		reset_store().await;
+		quota_backend_contract::policy_change_drains_old_generation(|id| open(id, true)).await;
+	}
+
+	#[tokio::test]
+	async fn quota_rebuild_drains_pending_creates_and_deletes() {
+		reset_store().await;
+		let (ds, ()) = open(Uuid::new_v4(), true).await;
+		quota_backend_contract::rebuild_interleaved_with_writer(
+			|_| async { (Arc::clone(&ds), ()) },
+			|_| async { (Arc::clone(&ds), ()) },
+			true,
+		)
+		.await;
+	}
+
 	#[cfg(feature = "maintenance-tasks")]
 	#[tokio::test]
 	async fn quota_rebuild_drains_writer_when_rebuilder_joins_late() {

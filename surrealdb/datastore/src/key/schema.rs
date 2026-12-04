@@ -325,6 +325,10 @@ keyspace! {
 					quota_table_bucket = ["!tb", generation: u64, rule: Str] => u64;
 					quota_field_usage = ["!fd", table: Table] => u64;
 					quota_record_usage = ["!rc", table: Table] => u64;
+					quota_record_balance = ["!rb", table: Table] => Vec<u8>;
+					quota_record_delta_group = ["!rd", table: Table, generation: u64] {
+						quota_record_delta = [uid: Uuid] => Vec<u8>;
+					}
 				}
 
 				/// A table definition, keyed by name within its database.

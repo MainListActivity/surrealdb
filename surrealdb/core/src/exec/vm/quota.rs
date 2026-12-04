@@ -1,6 +1,7 @@
 //! Native quota control-plane persistence and rebuild operations.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use surrealdb_types::ToSql;
@@ -12,6 +13,7 @@ use crate::catalog::{
 	Error, QuotaPolicyChange, QuotaPolicyDefinition, QuotaRuleDefinition, QuotaUsageMeta,
 	QuotaUsageState,
 };
+use crate::dbs::executor::in_standalone_quota_maintenance;
 use crate::exec::ExecutionContext;
 use crate::expr::Base;
 use crate::expr::statements::define::DefineKind;
@@ -55,6 +57,113 @@ pub(super) async fn execute(
 	command: &QuotaCommand,
 ) -> Result<Value> {
 	match command {
+		QuotaCommand::Rebuild {
+			if_needed,
+		} => rebuild(ctx, database, *if_needed).await,
+		QuotaCommand::Info {
+			structure,
+		} => info(ctx, database, *structure).await,
+		QuotaCommand::Define {
+			..
+		}
+		| QuotaCommand::Alter {
+			..
+		}
+		| QuotaCommand::Remove {
+			..
+		} => {
+			if ctx.ctx().try_get_transaction_factory()?.quota_write_fence_drain() {
+				change_policy_standalone(ctx, database, command).await
+			} else {
+				apply_policy(ctx, database, command).await
+			}
+		}
+	}
+}
+
+async fn change_policy_standalone(
+	ctx: &ExecutionContext,
+	database: &str,
+	command: &QuotaCommand,
+) -> Result<Value> {
+	if ctx.txn().shared_locked_reads() && ctx.txn().writeable() {
+		return apply_policy(ctx, database, command).await;
+	}
+	let opt = ctx.options().ok_or_else(|| anyhow!("quota statement requires session options"))?;
+	ctx.is_allowed(Action::Edit, ResourceKind::Quota, Base::Ns)?;
+	if opt.import {
+		bail!(Error::QuotaImportNotAllowed);
+	}
+	if ctx.txn().writeable() || !in_standalone_quota_maintenance() {
+		bail!(Error::QuotaUsageInvalid {
+			reason: "quota policy changes with a write drain must run outside a write transaction"
+				.to_owned(),
+		});
+	}
+
+	let factory = ctx.ctx().try_get_transaction_factory()?;
+	let sequences = ctx.ctx().try_get_sequences()?.clone();
+	let namespace = opt.ns()?;
+	let fence = factory.transaction(TransactionType::Write, sequences.clone()).await?;
+	let db = catch!(fence, fence.get_db_by_name(namespace, database, None).await);
+	let Some(db) = db else {
+		fence.cancel().await?;
+		bail!(Error::DbNotFound {
+			name: database.to_owned()
+		});
+	};
+	let (ns, db) = (db.namespace_id, db.database_id);
+	let token = if fence.shared_locked_reads() {
+		None
+	} else {
+		let quota = fence.quota_usage(ns, db);
+		catch!(fence, quota.ensure_writable().await);
+		Some(catch!(fence, quota.begin_rebuild().await))
+	};
+	let txn = if token.is_some() {
+		ctx.txn().note_external_effect();
+		fence.commit().await?;
+		drain_quota_writes(
+			factory,
+			&sequences,
+			ctx.ctx().node_id(),
+			fence.sole_writer(),
+			fence.write_commit_bound(),
+		)
+		.await?;
+		factory.transaction(TransactionType::Write, sequences.clone()).await?
+	} else {
+		fence
+	};
+	let txn = Arc::new(txn);
+	if let Some(token) = token {
+		catch!(txn, txn.quota_usage(ns, db).finish_policy_fence(token).await);
+	}
+	let inner = catch!(txn, ctx.with_transaction(Arc::clone(&txn)).map_err(anyhow::Error::from));
+	match apply_policy(&inner, database, command).await {
+		Ok(value) => {
+			ctx.txn().note_external_effect();
+			txn.commit().await?;
+			Ok(value)
+		}
+		Err(error) => {
+			txn.cancel().await?;
+			if let Some(token) = token {
+				let restore = factory.transaction(TransactionType::Write, sequences).await?;
+				catch!(restore, restore.quota_usage(ns, db).finish_policy_fence(token).await);
+				restore.commit().await?;
+			}
+			Err(error)
+		}
+	}
+}
+
+async fn apply_policy(
+	ctx: &ExecutionContext,
+	database: &str,
+	command: &QuotaCommand,
+) -> Result<Value> {
+	match command {
 		QuotaCommand::Define {
 			kind,
 			expected_generation,
@@ -70,11 +179,13 @@ pub(super) async fn execute(
 			expected_generation,
 		} => remove(ctx, database, *if_exists, *expected_generation).await,
 		QuotaCommand::Rebuild {
-			if_needed,
-		} => rebuild(ctx, database, *if_needed).await,
-		QuotaCommand::Info {
-			structure,
-		} => info(ctx, database, *structure).await,
+			..
+		}
+		| QuotaCommand::Info {
+			..
+		} => {
+			unreachable!("not a quota policy mutation")
+		}
 	}
 }
 
@@ -197,12 +308,12 @@ async fn define(
 		}
 	};
 
+	let quota = txn.quota_usage(db.namespace_id, db.database_id);
+	quota.fold_policy_record_counts(stored_generation.unwrap_or_default()).await?;
 	txn.put_compare_key(&quota_key, &policy, current.as_deref()).await?;
 	txn.put_compare_key(&generation_key, &policy.generation, stored_generation.as_ref()).await?;
 	let tables = txn.all_tb(db.namespace_id, db.database_id, None).await?;
-	txn.quota_usage(db.namespace_id, db.database_id)
-		.initialize_policy_table_buckets(&policy, &tables)
-		.await?;
+	quota.initialize_policy_table_buckets(&policy, &tables).await?;
 	let change = operation.latest_change(opt.auth.id().to_string(), policy.generation);
 	txn.set_key(
 		&QuotaLatestChangeKey {
@@ -331,11 +442,11 @@ async fn alter(
 		Some(current.as_ref()),
 	)
 	.await?;
+	let quota = txn.quota_usage(db.namespace_id, db.database_id);
+	quota.fold_policy_record_counts(stored_generation.unwrap_or_default()).await?;
 	txn.put_compare_key(&generation_key, &policy.generation, stored_generation.as_ref()).await?;
 	let tables = txn.all_tb(db.namespace_id, db.database_id, None).await?;
-	txn.quota_usage(db.namespace_id, db.database_id)
-		.initialize_policy_table_buckets(&policy, &tables)
-		.await?;
+	quota.initialize_policy_table_buckets(&policy, &tables).await?;
 	let change = operation.latest_change(opt.auth.id().to_string(), policy.generation);
 	txn.set_key(
 		&QuotaLatestChangeKey {
@@ -402,6 +513,9 @@ async fn remove(
 		current.generation.checked_add(1).ok_or_else(|| Error::QuotaPolicyInvalid {
 			reason: "quota policy generation overflow".to_owned(),
 		})?;
+	txn.quota_usage(db.namespace_id, db.database_id)
+		.fold_policy_record_counts(stored_generation.unwrap_or_default())
+		.await?;
 	txn.put_compare_key(&generation_key, &tombstone_generation, stored_generation.as_ref()).await?;
 	txn.del_compare_key(
 		&QuotaPolicyKey {
@@ -489,7 +603,7 @@ async fn rebuild(ctx: &ExecutionContext, database: &str, if_needed: bool) -> Res
 	}
 	// Reject unsupported layouts before persisting the maintenance fence. The scan repeats
 	// this check in its fenced snapshot to detect concurrent schema changes.
-	if drain && ctx.txn().writeable() {
+	if drain && (ctx.txn().writeable() || !in_standalone_quota_maintenance()) {
 		fence.cancel().await?;
 		bail!(Error::QuotaUsageInvalid {
 			reason: "quota rebuild with a write drain must run outside a write transaction"
