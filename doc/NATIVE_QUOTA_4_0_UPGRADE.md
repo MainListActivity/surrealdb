@@ -91,3 +91,57 @@ To disable this mode or roll back to a release that does not support it, first
 stop business writes throughout the store. With the mode still enabled, rebuild
 quota for each affected database (not `IF NEEDED`) to materialize its current
 record counts. Then switch all nodes and resume traffic.
+
+### Enabling the write drain on a single-node production server
+
+This procedure is for a production deployment with one SurrealDB server
+process writing the store (for example one container in front of a TiKV
+cluster). Every step uses the exact release image and CLI named by
+`compatibility/native-quota-v1.json`; releases from `4.0.1-native-quota.4`
+support this usage mode.
+
+Enable:
+
+1. Roll the server to the `4.0.1-native-quota.4` image, pinned by digest,
+   with `SURREAL_QUOTA_WRITE_FENCE_DRAIN` unset or `false`, and restart it.
+   Confirm the running build (`surreal version` inside the container) and the
+   `/capabilities` fork release both report `4.0.1-native-quota.4`, and that
+   normal reads and writes work.
+2. Confirm no node of an older release still writes the store. The upgraded
+   server must be the only SurrealDB process connected to the store: no
+   second container, rehearsal or trial server, older-release CLI import,
+   export or `sql` session, or other client opening the storage engine
+   directly. A node that shut down cleanly is not waited for; a node that
+   stopped otherwise is excluded from the drain only once its last heartbeat
+   is older than the barrier's exclusion window (on TiKV, 120 seconds: 30s
+   fence staleness, 50s commit bound, 30s abandoned-commit settle and 10s
+   clock margin), so after stopping any other writer wait longer than that
+   before continuing. A live node whose heartbeat carries no write-barrier
+   mark makes every drain fail.
+3. Set `SURREAL_QUOTA_WRITE_FENCE_DRAIN=true` in the server's environment
+   (for example its systemd environment file) and restart the server. The
+   value is read only at startup.
+4. Verify: the variable is present in the running process's environment;
+   a create and a delete in a test database succeed; and
+   `REBUILD QUOTA ON DATABASE <db>`, run as a standalone statement as the
+   namespace owner on a test database with a quota policy, succeeds and
+   leaves its reported usage equal to the physical record count. Then run
+   the product acceptance checks.
+
+Disable, or roll back to any release or configuration without the mode
+(including `4.0.1-native-quota.1` to `.3`, which open the same datastore
+format but do not read record-count delta keys):
+
+1. Stop business writes throughout the store, keeping the server running
+   with the mode still enabled.
+2. For each database with a quota policy, run
+   `REBUILD QUOTA ON DATABASE <db>` (not `IF NEEDED`) as a standalone
+   statement and confirm each one succeeds. This materializes current record
+   counts into base counters that a node without the mode reads correctly.
+3. Set `SURREAL_QUOTA_WRITE_FENCE_DRAIN=false` (or switch the image), restart
+   the server, confirm the running build and setting, and resume traffic.
+
+Never disable the mode by changing the variable and restarting alone: pending
+record-count deltas are then not counted, so usage is reported low and quota
+admission is no longer exact. Never run `REBUILD QUOTA` from a node with the
+mode disabled, or from an older release, while any writer has it enabled.
