@@ -570,6 +570,11 @@ impl TableDocIds {
 		tx.getu_key(&self.identity_key(id)).await.map(drop)
 	}
 
+	/// Guard an unmapped record against a concurrent doc-ID assignment.
+	pub async fn is_unmapped_for_update(&self, tx: &Transaction, id: &RecordIdKey) -> Result<bool> {
+		Ok(tx.getu_key(&self.identity_key(id)).await?.is_none())
+	}
+
 	/// Returns the existing doc-ID for `id`, or allocates, persists, and returns a
 	/// new one.
 	///

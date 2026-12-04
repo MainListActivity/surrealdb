@@ -6,7 +6,9 @@ use surrealdb_types::{SqlFormat, ToSql};
 use crate::dbs::QueryType;
 use crate::expr;
 use crate::expr::logical::{LogicalDdlStatement, LogicalOp, RequestStatementKind};
-use crate::expr::statements::{OptionStatement, RebuildStatement};
+use crate::expr::statements::{
+	AlterStatement, DefineStatement, OptionStatement, RebuildStatement, RemoveStatement,
+};
 use crate::observe::StatementType;
 
 /// One runtime statement or logical plan supplied by a frontend.
@@ -93,25 +95,47 @@ impl TopLevelStatement {
 		}
 	}
 
-	/// A quota rebuild opens its own write transactions. An inert operand lets
-	/// the standalone statement avoid opening a writer that its drain would wait for.
-	pub(crate) fn quota_rebuild_has_inert_operand(&self) -> bool {
-		fn rebuild(plan: &LogicalOp) -> Option<&RebuildStatement> {
+	/// Quota maintenance opens its own write transactions when using the drain. An inert operand
+	/// lets the standalone statement avoid opening a writer that its drain would wait for.
+	pub(crate) fn quota_maintenance_has_inert_operand(&self) -> bool {
+		macro_rules! database_operand {
+			($stmt:expr, $kind:ident) => {
+				if let $kind::Quota(stmt) = $stmt.as_ref() {
+					Some(&stmt.database)
+				} else {
+					None
+				}
+			};
+		}
+		fn plan_operand(plan: &LogicalOp) -> Option<&expr::Expr> {
 			let LogicalOp::Ddl(ddl) = plan else {
 				return None;
 			};
-			let LogicalDdlStatement::Rebuild(stmt) = &ddl.statement else {
-				return None;
-			};
-			Some(stmt)
+			match &ddl.statement {
+				LogicalDdlStatement::Define(stmt) => database_operand!(stmt, DefineStatement),
+				LogicalDdlStatement::Alter(stmt) => database_operand!(stmt, AlterStatement),
+				LogicalDdlStatement::Remove(stmt) => database_operand!(stmt, RemoveStatement),
+				LogicalDdlStatement::Rebuild(stmt) => database_operand!(stmt, RebuildStatement),
+			}
 		}
 		let stmt = match self {
-			Self::Ast(TopLevelExpr::Expr(expr::Expr::Rebuild(stmt))) => Some(&**stmt),
+			Self::Ast(TopLevelExpr::Expr(expr::Expr::Define(stmt))) => {
+				database_operand!(stmt, DefineStatement)
+			}
+			Self::Ast(TopLevelExpr::Expr(expr::Expr::Alter(stmt))) => {
+				database_operand!(stmt, AlterStatement)
+			}
+			Self::Ast(TopLevelExpr::Expr(expr::Expr::Remove(stmt))) => {
+				database_operand!(stmt, RemoveStatement)
+			}
+			Self::Ast(TopLevelExpr::Expr(expr::Expr::Rebuild(stmt))) => {
+				database_operand!(stmt, RebuildStatement)
+			}
 			Self::Ast(_) => None,
-			Self::Plan(op) => rebuild(op),
-			Self::Surreal(stmt) => rebuild(&stmt.plan),
+			Self::Plan(op) => plan_operand(op),
+			Self::Surreal(stmt) => plan_operand(&stmt.plan),
 		};
-		matches!(stmt, Some(RebuildStatement::Quota(stmt)) if evaluates_inertly(&stmt.database))
+		stmt.is_some_and(evaluates_inertly)
 	}
 
 	/// Whether this statement is a blocking `DEFINE INDEX` or `REBUILD INDEX`
