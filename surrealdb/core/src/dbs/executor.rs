@@ -3533,7 +3533,10 @@ impl Executor {
 		// The mode is chosen before anything is converted: the predicate
 		// answers from the statement's syntax alone, so which kind of
 		// transaction to open is known without building the expression tree.
-		let transaction_type = if stmt.read_only() {
+		let transaction_type = if stmt.read_only()
+			|| (kvs.transaction_factory().quota_write_fence_drain()
+				&& stmt.quota_rebuild_has_inert_operand())
+		{
 			TransactionType::Read
 		} else {
 			TransactionType::Write

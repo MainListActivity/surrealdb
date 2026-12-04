@@ -262,6 +262,132 @@ async fn execute_in_transaction(
 	(tx, result)
 }
 
+pub async fn independent_writes_on_quota_metadata(new_ds: impl CreateDs, expect_conflict: bool) {
+	let ds = setup(new_ds, Uuid::new_v4()).await;
+	statement_result(
+		&ds,
+		"CREATE left_table:one SET n = 0; CREATE right_table:one SET n = 0",
+		&database_owner(),
+	)
+	.await
+	.unwrap();
+
+	let (left, result) = execute_in_transaction(&ds, "UPDATE left_table:one SET n = 1").await;
+	result.unwrap();
+	let (right, result) = execute_in_transaction(&ds, "UPDATE right_table:one SET n = 1").await;
+	result.unwrap();
+	left.commit().await.unwrap();
+	let result = right.commit().await;
+	if expect_conflict {
+		let error = result.unwrap_err().to_string();
+		assert!(error.contains("Transaction conflict") && error.contains("!qm"), "{error}");
+	} else {
+		result.unwrap();
+	}
+
+	for table in ["left_table", "right_table"] {
+		assert_eq!(record_count(&ds, table).await, 1);
+	}
+}
+
+pub async fn rebuild_interleaved_with_writer(
+	new_ds: impl CreateDs,
+	join: impl CreateDs,
+	expect_drain: bool,
+) {
+	let writer = setup(new_ds, Uuid::new_v4()).await;
+	let (ns, db) = database_ids(&writer).await;
+	statement_result(
+		&writer,
+		"DEFINE TABLE rebuild_item; DEFINE FIELD name ON rebuild_item TYPE string",
+		&database_owner(),
+	)
+	.await
+	.unwrap();
+	let (pending, result) =
+		execute_in_transaction(&writer, "CREATE rebuild_item:one SET name = 'before'").await;
+	result.unwrap();
+	let (rebuilder, _) = join.create_ds(Uuid::new_v4()).await;
+	let (release_activation, activation_allowed) = tokio::sync::oneshot::channel();
+	if !expect_drain {
+		let triggers = Arc::clone(rebuilder.commit_triggers());
+		rebuilder.commit_triggers().set_before_commit_hook(Box::new(move || {
+			Box::pin(async move {
+				triggers.set_before_commit_hook(Box::new(move || {
+					Box::pin(async move {
+						activation_allowed.await.unwrap();
+					})
+				}));
+			})
+		}));
+	}
+	let rebuilding = tokio::spawn({
+		let rebuilder = Arc::clone(&rebuilder);
+		async move {
+			statement_result(&rebuilder, "REBUILD QUOTA ON DATABASE app", &namespace_owner()).await
+		}
+	});
+	let ready = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		loop {
+			let tx = writer.transaction(TransactionType::Read).await.unwrap();
+			let meta = tx.quota_usage(ns, db).meta().await.unwrap();
+			tx.cancel().await.unwrap();
+			if meta.state == QuotaUsageState::Rebuilding {
+				break;
+			}
+			assert!(!rebuilding.is_finished(), "rebuild finished before the pending writer");
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	});
+	ready.await.expect("rebuild did not commit its fence");
+	let (after_fence, result) =
+		execute_in_transaction(&writer, "CREATE rebuild_item:late SET name = 'after'").await;
+	let error = result.unwrap_err().to_string();
+	assert!(error.contains("ledger is rebuilding"), "{error}");
+	after_fence.cancel().await.unwrap();
+	assert!(!rebuilding.is_finished(), "rebuild must not pass the pending writer");
+	let committed = match pending.commit().await {
+		Ok(()) => 1,
+		Err(error) if is_expected_contention(&error) => 0,
+		Err(error) => panic!("unexpected pending writer error: {error}"),
+	};
+	if expect_drain {
+		assert_eq!(committed, 1, "the TiKV writer must commit and be included in the scan");
+	} else {
+		release_activation.send(()).unwrap();
+	}
+	tokio::time::timeout(std::time::Duration::from_secs(10), rebuilding)
+		.await
+		.expect("rebuild did not finish after the pending writer ended")
+		.unwrap()
+		.unwrap();
+	assert_eq!(record_count(&writer, "rebuild_item").await, committed);
+	assert_eq!(physical_record_count(&writer, "rebuild_item").await, committed as i64);
+	assert_eq!(field_count(&writer, "rebuild_item").await, 1);
+	statement_result(&writer, "CREATE rebuild_item:later SET name = 'ready'", &database_owner())
+		.await
+		.unwrap();
+	assert_eq!(record_count(&writer, "rebuild_item").await, committed + 1);
+	assert_eq!(physical_record_count(&writer, "rebuild_item").await, committed as i64 + 1);
+	if !Arc::ptr_eq(&writer, &rebuilder) {
+		rebuilder.shutdown().await.unwrap();
+	}
+	writer.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "kv-tikv")]
+pub async fn rebuild_refuses_unanswered_node(new_ds: impl CreateDs, join: impl CreateDs) {
+	let ds = setup(new_ds, Uuid::new_v4()).await;
+	let (unanswered, _) = join.create_ds(Uuid::new_v4()).await;
+	unanswered.insert_node().await.unwrap();
+	let error = statement_error(&ds, "REBUILD QUOTA ON DATABASE app", &namespace_owner()).await;
+	assert!(error.contains("cannot answer the quota rebuild write barrier"), "{error}");
+	let error = statement_error(&ds, "CREATE fenced:record", &database_owner()).await;
+	assert!(error.contains("ledger is rebuilding"), "{error}");
+	unanswered.shutdown().await.unwrap();
+	ds.shutdown().await.unwrap();
+}
+
 pub async fn atomic_fault_and_commit_unknown_contract(new_ds: impl CreateDs) {
 	let node_id = Uuid::new_v4();
 	let ds = setup(new_ds, node_id).await;

@@ -44,3 +44,22 @@ The local TiKV tests use an independently created three-node TiKV 8.5.6 API1
 cluster with loopback-only published endpoints. Destructive quota tests require
 both explicit opt-in and the exact loopback PD endpoint. They must not be
 repointed at a deployed store.
+
+## Optional write drain for online quota rebuilds
+
+`SURREAL_QUOTA_WRITE_FENCE_DRAIN=true` removes the per-database quota metadata
+write from business transactions on backends without shared locked reads, such
+as TiKV. The server reads it at startup; it defaults to false.
+
+Enable it only after every node writing the store runs a release that supports
+the option and participates in the write barrier. While any writer has it
+enabled, run `REBUILD QUOTA` only from nodes with the option enabled. Never
+run it from a legacy binary during that time. On a shared store, writer nodes
+must register and run the node heartbeat and write-barrier responder before
+serving writes.
+
+Run `REBUILD QUOTA ON DATABASE name` as a standalone statement when using the
+write drain. It fences the target database, drains writers across the store,
+then scans and activates the epoch it staged. If the drain fails, writes to the
+target database stay refused until a rebuild succeeds. Independent writes that
+change usage can still contend on the quota policy generation key.

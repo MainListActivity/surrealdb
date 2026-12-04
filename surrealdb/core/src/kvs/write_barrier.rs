@@ -205,7 +205,7 @@ impl WriteBarrier {
 		let asked = if local_only {
 			None
 		} else {
-			Some(raise(tf, sequences, &target).await?)
+			Some(raise(tf, sequences, Some(&target)).await?)
 		};
 		Ok(Self {
 			since,
@@ -263,6 +263,53 @@ impl WriteBarrier {
 			None => DRAIN_POLL,
 		}
 	}
+}
+
+/// Drain all writers before taking a database-wide quota rebuild snapshot. A
+/// barrier without a table target covers the whole store, including catalog
+/// writes and transactions parked on an index build.
+pub(crate) async fn drain_quota_writes(
+	tf: &TransactionFactory,
+	sequences: &Sequences,
+	node: Uuid,
+	sole_writer: bool,
+	commit_bound: Duration,
+) -> Result<()> {
+	let _running = tf.begin_write_wait(None);
+	let since = tf.live_writes().advance();
+	let began = web_time::Instant::now();
+	let timeout = WRITE_BARRIER_WAIT + exclude_after(commit_bound);
+	common::time::timeout(timeout, async {
+		let asked = if sole_writer {
+			None
+		} else {
+			Some(raise(tf, sequences, None).await?)
+		};
+		loop {
+			let local = local_writes_settled(tf.live_writes(), since, began, node, None);
+			if let Some(asked) = asked {
+				let tx = tf.transaction(TransactionType::Read, sequences.clone()).await?;
+				let answered = catch!(tx, answers(&tx, node, asked).await);
+				tx.cancel().await?;
+				match answered {
+					Answers::Unsupported(nd) => {
+						anyhow::bail!(
+							"live node {nd} cannot answer the quota rebuild write barrier"
+						);
+					}
+					Answers::All if local => return Ok(()),
+					Answers::All | Answers::Pending => {}
+				}
+				common::time::sleep(WRITE_BARRIER_POLL).await;
+			} else if local {
+				return Ok(());
+			} else {
+				common::time::sleep(DRAIN_POLL).await;
+			}
+		}
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("timed out draining writers for quota rebuild"))?
 }
 
 /// Whether every write transaction of this datastore counted into `since` or an earlier epoch has
@@ -376,7 +423,7 @@ async fn answers(tx: &Transaction, node: Uuid, asked: u64) -> Result<Answers> {
 async fn raise(
 	tf: &TransactionFactory,
 	sequences: &Sequences,
-	target: &FencedTable,
+	target: Option<&FencedTable>,
 ) -> Result<u64> {
 	// Held until the barrier is recorded as this datastore's own, so no answer reads it first.
 	let _raising = tf.live_writes().lock_raises().await;
@@ -385,21 +432,22 @@ async fn raise(
 		let current = catch!(tx, tx.get_key(&WriteBarrierKey {}, None).await);
 		let next = current.unwrap_or(0).saturating_add(1);
 		catch!(tx, tx.put_compare_key(&WriteBarrierKey {}, &next, current.as_ref()).await);
-		// The barrier names the table it is raised for, beside a bounded run of the newest ones.
-		let (ns, db, tb) = target;
-		catch!(
-			tx,
-			tx.set_key(
-				&WriteBarrierTargetKey {
-					seq: next,
-					ns: *ns,
-					db: *db,
-					tb: std::borrow::Cow::Borrowed(tb),
-				},
-				&()
-			)
-			.await
-		);
+		// An absent target makes responders wait for writes on every table.
+		if let Some((ns, db, tb)) = target {
+			catch!(
+				tx,
+				tx.set_key(
+					&WriteBarrierTargetKey {
+						seq: next,
+						ns: *ns,
+						db: *db,
+						tb: std::borrow::Cow::Borrowed(tb),
+					},
+					&()
+				)
+				.await
+			);
+		}
 		if let Some(pruned) = next.checked_sub(KEPT_TARGETS) {
 			catch!(
 				tx,

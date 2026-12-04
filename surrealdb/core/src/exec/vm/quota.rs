@@ -18,6 +18,7 @@ use crate::expr::statements::define::DefineKind;
 use crate::expr::statements::quota::{AlterQuotaClause, QuotaRule};
 use crate::iam::{Action, ResourceKind};
 use crate::key::schema::{QuotaGenerationKey, QuotaLatestChangeKey, QuotaPolicyKey};
+use crate::kvs::write_barrier::drain_quota_writes;
 use crate::kvs::{Transaction, TransactionType};
 use crate::observe::{
 	QuotaEvent, QuotaEventCtx, QuotaEventKind, QuotaEventOutcome, QuotaEventSafe,
@@ -459,6 +460,7 @@ async fn rebuild(ctx: &ExecutionContext, database: &str, if_needed: bool) -> Res
 	// Persist the maintenance fence before any scan. A crash or disconnect
 	// after this commit leaves the database read-only in Rebuilding.
 	let fence = factory.transaction(TransactionType::Write, sequences.clone()).await?;
+	let drain = factory.quota_write_fence_drain() && !fence.shared_locked_reads();
 	let old_meta = fence.quota_usage(db.namespace_id, db.database_id).meta().await?;
 	let generation = fence
 		.get_key(
@@ -487,27 +489,51 @@ async fn rebuild(ctx: &ExecutionContext, database: &str, if_needed: bool) -> Res
 	}
 	// Reject unsupported layouts before persisting the maintenance fence. The scan repeats
 	// this check in its fenced snapshot to detect concurrent schema changes.
+	if drain && ctx.txn().writeable() {
+		fence.cancel().await?;
+		bail!(Error::QuotaUsageInvalid {
+			reason: "quota rebuild with a write drain must run outside a write transaction"
+				.to_owned(),
+		});
+	}
 	if let Err(error) = fence.ensure_quota_rebuild_supported(db.namespace_id, db.database_id).await
 	{
 		fence.cancel().await?;
 		return Err(error);
 	}
-	fence.quota_usage(db.namespace_id, db.database_id).begin_rebuild().await?;
+	let staged_epoch = fence.quota_usage(db.namespace_id, db.database_id).begin_rebuild().await?;
+	ctx.txn().note_external_effect();
 	fence.commit().await?;
+
+	if drain {
+		drain_quota_writes(
+			factory,
+			&sequences,
+			ctx.ctx().node_id(),
+			fence.sole_writer(),
+			fence.write_commit_bound(),
+		)
+		.await?;
+	}
 
 	// Build the trusted snapshot while the committed fence rejects all
 	// catalog and record mutations for this database.
 	let scan_tx = factory.transaction(TransactionType::Read, sequences.clone()).await?;
-	let scan = scan_tx.scan_quota_usage(db.namespace_id, db.database_id).await?;
+	let scan = catch!(scan_tx, scan_tx.scan_quota_usage(db.namespace_id, db.database_id).await);
 	scan_tx.cancel().await?;
 
 	// Stage, validate, and switch the epoch atomically.
 	let activate = factory.transaction(TransactionType::Write, sequences.clone()).await?;
 	let quota = activate.quota_usage(db.namespace_id, db.database_id);
-	quota.stage_rebuild_scan(&scan).await?;
-	let validated = quota.validate_staged_epoch(&scan.snapshot).await?;
-	quota.activate_validated_epoch(validated).await?;
-	let new_meta = quota.meta().await?;
+	let staged = catch!(activate, quota.meta().await);
+	if staged.state != QuotaUsageState::Rebuilding || staged.staged_epoch != Some(staged_epoch) {
+		activate.cancel().await?;
+		bail!(Error::QuotaConflict);
+	}
+	catch!(activate, quota.stage_rebuild_scan(&scan).await);
+	let validated = catch!(activate, quota.validate_staged_epoch(&scan.snapshot).await);
+	catch!(activate, quota.activate_validated_epoch(validated).await);
+	let new_meta = catch!(activate, quota.meta().await);
 	activate.commit().await?;
 
 	// Inactive epochs are not authoritative. Cleanup is best-effort after

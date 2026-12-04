@@ -501,8 +501,8 @@ impl Transaction {
 
 		for ((ns, db), bound) in &snapshot.databases {
 			let facade = self.quota_usage(*ns, *db);
-			// Reassert both observed fences. A concurrent usage rebuild or policy
-			// generation switch must make this business transaction conflict.
+			// Pin the policy generation and reassert the usage metadata. A
+			// rebuild must include this commit or prevent it from landing.
 			facade.reassert_meta(&bound.meta).await?;
 			let epoch = bound.meta.active_epoch.ok_or_else(|| Error::QuotaUsageInvalid {
 				reason: "ready quota usage metadata has no active epoch".to_owned(),
@@ -1146,14 +1146,10 @@ impl QuotaTransaction<'_> {
 		Ok(meta)
 	}
 
-	/// Reassert observed metadata so this transaction conflicts with a
-	/// concurrent maintenance-state transition at commit time.
+	/// A writer using only its snapshot must end before a rebuild scans, or its
+	/// writes can be missed by the scan while its deltas land in the retired epoch.
 	async fn reassert_meta(&self, meta: &QuotaUsageMeta) -> Result<()> {
 		let _unguarded = self.tx.unguard_writes();
-		// A shared conflict-tracked read prevents a concurrent rebuild from
-		// committing unnoticed without making unrelated writers conflict with
-		// each other. Backends with exclusive locked reads retain the existing
-		// compare-and-write fence.
 		if self.tx.shared_locked_reads() {
 			let observed = self
 				.tx
@@ -1163,6 +1159,12 @@ impl QuotaTransaction<'_> {
 				})
 				.await?;
 			if observed.as_ref() != Some(meta) {
+				bail!(Error::QuotaConflict);
+			}
+			return Ok(());
+		}
+		if self.tx.quota_write_fence_drain && meta.state == QuotaUsageState::Ready {
+			if self.stored_meta().await?.as_ref() != Some(meta) {
 				bail!(Error::QuotaConflict);
 			}
 			return Ok(());
