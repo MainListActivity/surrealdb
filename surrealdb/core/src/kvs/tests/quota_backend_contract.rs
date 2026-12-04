@@ -262,6 +262,7 @@ async fn execute_in_transaction(
 	(tx, result)
 }
 
+#[cfg(all(feature = "test-hooks", any(feature = "kv-mem", feature = "kv-tikv")))]
 pub async fn independent_writes_on_quota_metadata(new_ds: impl CreateDs, expect_conflict: bool) {
 	let ds = setup(new_ds, Uuid::new_v4()).await;
 	statement_result(
@@ -290,6 +291,10 @@ pub async fn independent_writes_on_quota_metadata(new_ds: impl CreateDs, expect_
 	}
 }
 
+#[cfg(all(
+	feature = "test-hooks",
+	any(feature = "kv-mem", all(feature = "kv-tikv", feature = "maintenance-tasks"))
+))]
 pub async fn rebuild_interleaved_with_writer(
 	new_ds: impl CreateDs,
 	join: impl CreateDs,
@@ -375,7 +380,7 @@ pub async fn rebuild_interleaved_with_writer(
 	writer.shutdown().await.unwrap();
 }
 
-#[cfg(feature = "kv-tikv")]
+#[cfg(all(feature = "test-hooks", feature = "kv-tikv"))]
 pub async fn rebuild_refuses_unanswered_node(new_ds: impl CreateDs, join: impl CreateDs) {
 	let ds = setup(new_ds, Uuid::new_v4()).await;
 	let (unanswered, _) = join.create_ds(Uuid::new_v4()).await;
