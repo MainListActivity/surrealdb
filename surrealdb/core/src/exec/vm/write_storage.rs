@@ -473,11 +473,24 @@ pub(super) async fn step(
 					ctx.table.graph_doc_ids
 						|| ctx.indexes.iter().any(IndexDefinition::uses_shared_doc_ids)
 				}
-				StorageFact::GraphDocIdsSettled => ctx
-					.txn()
-					.graph_doc_ids_settled(ctx.db.namespace_id, ctx.db.database_id, &ctx.table.name)
-					.await
-					.map_err(ControlFlow::Err)?,
+				StorageFact::GraphDocIdsSettled => {
+					let txn = ctx.txn();
+					let (ns, db, table) =
+						(ctx.db.namespace_id, ctx.db.database_id, &ctx.table.name);
+					// An unmapped record can become a graph consumer only if the
+					// fold publishes its forward mapping. Guard that key first,
+					// so deleting distinct unmapped records takes distinct locks.
+					if txn.uses_quota_write_drain()
+						&& TableDocIds::new(ns, db, table.clone())
+							.is_unmapped_for_update(&txn, &indexed_record(row)?.key)
+							.await
+							.map_err(ControlFlow::Err)?
+					{
+						false
+					} else {
+						txn.graph_doc_ids_settled(ns, db, table).await.map_err(ControlFlow::Err)?
+					}
+				}
 			};
 			Ok(if holds == *when {
 				*target as usize

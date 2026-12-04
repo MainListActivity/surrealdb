@@ -17,14 +17,18 @@ pub const NATIVE_QUOTA_FORK_ID: &str = "mainlistactivity/surrealdb-native-quota"
 /// [`COMPATIBLE_FORK_RELEASES`] reads the same protected format revisions.
 pub const MINIMUM_COMPATIBLE_FORK_RELEASE: &str = "4.0.1-native-quota.1";
 /// Release identity of this binary for storage compatibility comparisons.
-pub const CURRENT_FORK_RELEASE: &str = "4.0.1-native-quota.3";
+pub const CURRENT_FORK_RELEASE: &str = "4.0.1-native-quota.4";
 /// Fork releases sharing the same protected storage, catalog, and usage format
 /// revisions. A datastore marker naming any of them may be opened by a binary of
 /// any of them; a release outside the set is rejected. Membership is a
 /// storage-format statement, not permission to mix versions in one datastore or
 /// cluster: that policy stays exact-release-only.
-pub const COMPATIBLE_FORK_RELEASES: &[&str] =
-	&["4.0.1-native-quota.1", "4.0.1-native-quota.2", "4.0.1-native-quota.3"];
+pub const COMPATIBLE_FORK_RELEASES: &[&str] = &[
+	"4.0.1-native-quota.1",
+	"4.0.1-native-quota.2",
+	"4.0.1-native-quota.3",
+	"4.0.1-native-quota.4",
+];
 /// Current structured storage marker format.
 pub const FORK_STORAGE_FORMAT_REVISION: u16 = 1;
 
@@ -181,7 +185,7 @@ mod tests {
 
 	#[test]
 	fn marker_release_outside_the_compatible_set_is_rejected() {
-		for release in ["3.3.0-native-quota.1", "4.0.1-native-quota.4", "4.0.1-native-quota.99"] {
+		for release in ["3.3.0-native-quota.1", "4.0.1-native-quota.5", "4.0.1-native-quota.99"] {
 			let mut marker = ForkStorageFormat::current();
 			marker.minimum_compatible_fork_release = release.to_owned();
 			assert!(marker.validate().is_err(), "marker release {release} must not open");
