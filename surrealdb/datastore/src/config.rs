@@ -94,6 +94,12 @@ pub struct TransactionConfig {
 	/// What happens when no published snapshot meets a request's bound
 	/// (default: `allow`).
 	pub read_snapshot_fallback: FallbackPolicy,
+	/// `SURREAL_QUOTA_WRITE_FENCE_DRAIN` (default false) uses a write drain for online
+	/// quota rebuilds on stores without shared locked reads. Enable only once every
+	/// node writing the store runs a release with this option and participates in
+	/// the write barrier. Do not run `REBUILD QUOTA` from a legacy binary or a node
+	/// with this option disabled while any writer has it enabled.
+	pub quota_write_fence_drain: bool,
 }
 
 impl Default for TransactionConfig {
@@ -103,6 +109,7 @@ impl Default for TransactionConfig {
 			transaction_max_write_keys: 0,
 			read_snapshot_max_staleness: Duration::from_secs(3600),
 			read_snapshot_fallback: FallbackPolicy::Allow,
+			quota_write_fence_drain: false,
 		}
 	}
 }
@@ -116,7 +123,8 @@ impl cnf::Config for TransactionConfig {
 				&mut self.read_snapshot_max_staleness,
 				|x| x.trim().parse().ok().map(Duration::from_secs),
 			)
-			.parse_key("read_snapshot_fallback", &mut self.read_snapshot_fallback);
+			.parse_key("read_snapshot_fallback", &mut self.read_snapshot_fallback)
+			.parse_key_bool("quota_write_fence_drain", &mut self.quota_write_fence_drain);
 	}
 }
 

@@ -5,6 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use surrealdb_catalog as catalog;
+#[cfg(any(feature = "kv-mem", feature = "kv-tikv"))]
+use surrealdb_cnf::ConfigMap;
 use surrealdb_core::dbs;
 use uuid::Uuid;
 mod kvs {
@@ -34,6 +36,27 @@ mod mem {
 		(ds, ())
 	}
 	quota_backend_contract::define_tests!(new_ds);
+
+	#[tokio::test]
+	async fn quota_independent_writes_do_not_conflict_on_quota_metadata() {
+		quota_backend_contract::independent_writes_on_quota_metadata(new_ds, false).await;
+	}
+
+	#[tokio::test]
+	async fn quota_rebuild_interleaved_with_writer() {
+		let ds = Datastore::builder()
+			.without_maintenance_tasks()
+			.with_config(ConfigMap::empty().with_key_value("quota_write_fence_drain", "true"))
+			.build_with_path("memory")
+			.await
+			.unwrap();
+		quota_backend_contract::rebuild_interleaved_with_writer(
+			|_| async { (Arc::clone(&ds), ()) },
+			|_| async { (Arc::clone(&ds), ()) },
+			false,
+		)
+		.await;
+	}
 }
 impl<F, Fut> CreateDs for F
 where
@@ -103,7 +126,30 @@ mod tikv {
 	use surrealdb_kvs::TransactionType;
 
 	use super::*;
+	const ENDPOINT: &str = "tikv:127.0.0.1:2379";
+
+	async fn open(id: Uuid, drain: bool) -> (Arc<Datastore>, ()) {
+		let config = if drain {
+			ConfigMap::empty().with_key_value("quota_write_fence_drain", "true")
+		} else {
+			ConfigMap::empty()
+		};
+		let ds = Datastore::builder()
+			.without_maintenance_tasks()
+			.with_config(config)
+			.with_id(id)
+			.build_with_path(ENDPOINT)
+			.await
+			.unwrap();
+		(ds, ())
+	}
+
 	async fn new_ds(id: Uuid) -> (Arc<Datastore>, ()) {
+		reset_store().await;
+		open(id, false).await
+	}
+
+	async fn reset_store() {
 		assert_eq!(
 			std::env::var("SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE").as_deref(),
 			Ok("1"),
@@ -118,7 +164,7 @@ mod tikv {
 		backends.register(surrealdb_kvs_tikv::TikvProvider);
 		let builder = backends
 			.new_transaction_builder(
-				"tikv:127.0.0.1:2379",
+				ENDPOINT,
 				tokio_util::sync::CancellationToken::new(),
 				surrealdb_cnf::ConfigMap::empty(),
 			)
@@ -129,13 +175,44 @@ mod tikv {
 		tx.commit().await.unwrap();
 		drop(tx);
 		builder.shutdown().await.unwrap();
-		let ds = Datastore::builder()
-			.without_maintenance_tasks()
-			.with_id(id)
-			.build_with_path("tikv:127.0.0.1:2379")
-			.await
-			.unwrap();
-		(ds, ())
 	}
 	quota_backend_contract::define_tests!(new_ds);
+
+	#[cfg(feature = "maintenance-tasks")]
+	async fn opted_in_node(id: Uuid) -> (Arc<Datastore>, ()) {
+		let (ds, ()) = open(id, true).await;
+		ds.insert_node().await.unwrap();
+		ds.start_maintenance_tasks_checked().await.unwrap();
+		(ds, ())
+	}
+
+	#[tokio::test]
+	async fn quota_independent_writes_do_not_conflict_on_quota_metadata() {
+		reset_store().await;
+		quota_backend_contract::independent_writes_on_quota_metadata(|id| open(id, true), false)
+			.await;
+	}
+
+	#[tokio::test]
+	async fn quota_independent_writes_still_conflict_without_opt_in() {
+		quota_backend_contract::independent_writes_on_quota_metadata(new_ds, true).await;
+	}
+
+	#[cfg(feature = "maintenance-tasks")]
+	#[tokio::test]
+	async fn quota_rebuild_drains_writer_when_rebuilder_joins_late() {
+		reset_store().await;
+		quota_backend_contract::rebuild_interleaved_with_writer(opted_in_node, opted_in_node, true)
+			.await;
+	}
+
+	#[tokio::test]
+	async fn quota_rebuild_refuses_unanswered_node() {
+		reset_store().await;
+		quota_backend_contract::rebuild_refuses_unanswered_node(
+			|id| open(id, true),
+			|id| open(id, true),
+		)
+		.await;
+	}
 }
