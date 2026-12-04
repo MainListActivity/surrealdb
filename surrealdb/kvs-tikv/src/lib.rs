@@ -27,7 +27,7 @@ use surrealdb_kvs::{
 	DestroyRange, DestroyRangeHandle, Key, KeyRange, Maintenance, MaintenanceHandle, Metrics,
 	TransactionBuilder, TransactionType, Val,
 };
-use tikv::transaction::ResolveLocksOptions;
+use tikv::transaction::{HeartbeatOption, ResolveLocksOptions};
 use tikv::{CheckLevel, Config, TimestampExt, TransactionClient, TransactionOptions};
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, instrument, trace, warn};
@@ -37,6 +37,12 @@ use tracing::{debug, error, info, instrument, trace, warn};
 /// region the transaction wrote, so a transaction of many thousands of keys outlasts the default
 /// bound; this stays below a minute, the longest a statement runs by default.
 const WRITE_COMMIT_BOUND: Duration = Duration::from_secs(50);
+
+/// How often a committing transaction renews its locks. The client writes its locks with a 3s TTL
+/// but renews them first after 10s by default, so a commit slowed past 3s has its locks resolved
+/// as expired by other transactions and fails with `TxnLockNotFound`. Renewing every second keeps
+/// the locks of a live commit from expiring; a commit that finishes sooner sends no renewal.
+const COMMIT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 const TARGET: &str = "surrealdb::core::kvs::tikv";
 
@@ -626,7 +632,8 @@ impl Datastore {
 	pub async fn transaction(&self, ty: TransactionType) -> Result<Box<dyn Transactable>> {
 		let cfg = &self.handle.config;
 		// All transactions are optimistic
-		let mut opt = TransactionOptions::new_optimistic();
+		let mut opt = TransactionOptions::new_optimistic()
+			.heartbeat_option(HeartbeatOption::FixedTime(COMMIT_HEARTBEAT_INTERVAL));
 		// Use async commit to determine transaction state earlier
 		if cfg.async_commit {
 			opt = opt.use_async_commit();
