@@ -12,7 +12,7 @@ reason = "ALTER SYSTEM QUIESCE WRITES refuses write commits while armed, reads s
 value = "NONE"
 
 [[test.results]]
-error = "There was a problem with the key-value store: Transaction conflict: writes are quiesced for maintenance; retry after the quiescence is released. This transaction can be retried"
+error = "There was a problem with the key-value store: writes are quiesced for maintenance; retry after the quiescence is released"
 
 [[test.results]]
 value = "[]"

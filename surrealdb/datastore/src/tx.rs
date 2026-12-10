@@ -8153,13 +8153,11 @@ impl Transaction {
 		// quiescence is armed before its drain reads the commits under way, so one of
 		// the two sees the other and no commit the quiescence must refuse lands after
 		// its drain ends. A transaction not counted (nothing to admit) is not refused:
-		// its commit lands no write. The conflict is retryable by contract: the client
-		// may run the write again once the quiescence is released or its lease lapses.
+		// its commit lands no write. The refusal is not retried internally
+		// ([`surrealdb_kvs::Error::WritesQuiesced`]): the client may run the write again
+		// once the quiescence is released or its lease lapses.
 		if committing.is_some() && self.triggers.live_writes.quiesce_active() {
-			return Err(KvsError::TransactionConflict(
-				"writes are quiesced for maintenance; retry after the quiescence is released"
-					.to_string(),
-			));
+			return Err(KvsError::WritesQuiesced);
 		}
 		if self.writeable()
 			&& !self.sole_writer()

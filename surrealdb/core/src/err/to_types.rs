@@ -110,6 +110,13 @@ fn into_types_error_inner(error: Error, message: String) -> TypesError {
 			KvsError::TransactionFinished
 			| KvsError::TransactionReadonly
 			| KvsError::TransactionConditionNotMet => TypesError::query(message, None),
+			// Kept out of conflict-class deliberately: that class tells SDKs the
+			// transaction can be retried at once, and an automatic retry loop is
+			// the one response a minutes-long maintenance barrier must not meet —
+			// the client would hold the connection for the whole lease or land
+			// the write after it lapses. A plain query error carries no retry
+			// semantics; the message says when a retry makes sense.
+			KvsError::WritesQuiesced => TypesError::query(message, None),
 			KvsError::UnsupportedVersionedQueries | KvsError::UnsupportedLockedReads => {
 				TypesError::configuration(message, None)
 			}

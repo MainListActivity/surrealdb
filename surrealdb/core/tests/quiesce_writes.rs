@@ -108,12 +108,19 @@ async fn quiesce_contract(ds: Arc<Datastore>) {
 	// Reads answer while writes are refused.
 	assert!(run(&ds, "SELECT * FROM t LIMIT 1", &session).await.is_ok(), "reads must flow");
 
-	// Writes are refused, and their error is the retryable conflict.
+	// Writes are refused — fast. The barrier holds for minutes at a time, so
+	// rerunning the statement internally would either hold the connection for
+	// the whole lease or land the write after it lapses: the refusal must reach
+	// the caller at once, and retrying is the caller's decision. A wall-clock
+	// bound is the regression guard: internal retries cost seconds each.
+	let started = std::time::Instant::now();
 	let error = run(&ds, "CREATE t SET n = 1", &session).await.unwrap_err();
 	assert!(
-		error.contains("writes are quiesced") && error.contains("can be retried"),
-		"a refused write must carry the retryable conflict: {error}"
+		started.elapsed() < Duration::from_secs(5),
+		"a refused write must answer at once, not after internal retries: {:?}",
+		started.elapsed()
 	);
+	assert!(error.contains("writes are quiesced"), "a refused write must say why: {error}");
 
 	// Releasing is idempotent: a second release is a no-op.
 	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
