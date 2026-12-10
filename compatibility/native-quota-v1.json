@@ -174,7 +174,7 @@
   "oci_labels": {
     "org.opencontainers.image.vendor": "MainListActivity",
     "io.mainlistactivity.surrealdb.fork": "mainlistactivity/surrealdb-native-quota",
-    "io.mainlistactivity.surrealdb.fork-release": "4.0.1-native-quota.4",
+    "io.mainlistactivity.surrealdb.fork-release": "4.0.1-native-quota.5",
     "io.mainlistactivity.surrealdb.manifest-revision": "native-quota-v2.0",
     "io.mainlistactivity.surrealdb.quota-contract": "native-quota-v1",
     "io.mainlistactivity.surrealdb.storage-format": "1",
