@@ -852,10 +852,11 @@ impl LiveTransactions {
 pub const WRITE_COMMIT_BOUND: std::time::Duration = surrealdb_kvs::api::DEFAULT_WRITE_COMMIT_BOUND;
 
 /// How long a write commit abandoned at [`WRITE_COMMIT_BOUND`] still counts as under way in its
-/// epoch ([`LiveWrites::hold_commit`]). A storage engine that commits in two phases may still
-/// land a commit its client stopped waiting for, so the node answers no write barrier that would
-/// pass it until this has elapsed: by then the commit has landed, or never will, within the
-/// window a build allows a node left out of its wait.
+/// epoch. A storage engine that commits in two phases may still
+/// land a commit its client stopped waiting for, so the commit counts as under way until a
+/// probe of its primary key proves the outcome fixed; this settle — the lock TTL plus margin —
+/// is how long the probe waits before its answer is final, not a pause the drain substitutes
+/// for proof.
 pub const ABANDONED_COMMIT_SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The fence that stops a datastore whose heartbeat has lapsed from committing writes to a store
@@ -1825,13 +1826,6 @@ impl LiveWrites {
 			return fences.values().any(|fence| epoch < *fence);
 		}
 		written.roots.iter().any(|root| fences.get(root).is_some_and(|fence| epoch < *fence))
-	}
-
-	/// Count a commit of a transaction of `epoch`, abandoned before its outcome was known, as under
-	/// way until [`Self::end_commit`]: a wait that would pass it waits for it as for a commit still
-	/// running ([`ABANDONED_COMMIT_SETTLE`]).
-	pub(crate) fn hold_commit(&self, epoch: u64, shard: LiveShard) {
-		self.counts(shard).lock().entry(epoch).or_default().committing += 1;
 	}
 
 	/// Count a commit counted by [`Self::begin_commit`] as no longer under way.

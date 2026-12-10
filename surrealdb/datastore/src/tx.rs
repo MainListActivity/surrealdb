@@ -8113,6 +8113,19 @@ impl Transaction {
 	/// counted as under way until a probe of its primary key proves the outcome
 	/// fixed — the lock resolved or nothing the dead driver could still land.
 	/// Nothing written means nothing can land, so no hold is taken.
+	/// [`Self::hold_commit_until_proven`] for a test that has no written key of its
+	/// own: hold the current epoch for `key` exactly as an unknown-outcome commit
+	/// would, so the probe-driven release can be observed without stranding a real
+	/// commit.
+	#[cfg(test)]
+	fn hold_commit_until_proven_for_test(&self, key: Vec<u8>, ttl: std::time::Duration) {
+		let epoch = self.live_write_epoch.load(Ordering::SeqCst);
+		if epoch == NO_LIVE_EPOCH {
+			return;
+		}
+		self.triggers.live_writes.hold_commit_until_proven(epoch, self.live_shard, key, ttl);
+	}
+
 	fn hold_commit_until_proven(&self) {
 		let epoch = self.live_write_epoch.load(Ordering::SeqCst);
 		if epoch == NO_LIVE_EPOCH {
@@ -8128,20 +8141,6 @@ impl Transaction {
 			key,
 			crate::triggers::ABANDONED_COMMIT_SETTLE,
 		);
-	}
-
-	fn hold_abandoned_commit(&self, settle: std::time::Duration) {
-		let epoch = self.live_write_epoch.load(Ordering::SeqCst);
-		if epoch == NO_LIVE_EPOCH {
-			return;
-		}
-		let shard = self.live_shard;
-		self.triggers.live_writes.hold_commit(epoch, shard);
-		let triggers = Arc::clone(&self.triggers);
-		common::rt::spawn_detached(async move {
-			sleep(settle).await;
-			triggers.live_writes.end_commit(epoch, shard);
-		});
 	}
 
 	/// Admit this transaction's commit, which counts as under way until the answered guard is
@@ -18419,23 +18418,26 @@ mod speculation_tests {
 		Key::from(bytes.to_vec())
 	}
 
-	/// A write commit abandoned before its outcome was known still counts as under way in its
-	/// epoch for the settle it is held for, so no wait for the writes older than it ends before
-	/// then, even though the transaction itself has ended.
+	/// A write commit whose outcome the store could not report counts as under way in its
+	/// epoch until a probe proves its finality — not for a fixed wait: the count outlasts
+	/// any pause the test cares to make, and ends the moment the proof lands.
 	#[tokio::test]
-	async fn an_abandoned_commit_holds_its_epoch_until_it_settles() {
+	async fn an_unproven_commit_holds_its_epoch_until_proven() {
 		use std::time::Duration;
 		let (tf, sequences) = factory().await;
 		let tx = tf.transaction(TransactionType::Write, sequences).await.unwrap();
 		let live = tf.live_writes();
 		let since = live.advance();
-		tx.hold_abandoned_commit(Duration::from_millis(300));
+		tx.hold_commit_until_proven_for_test(
+			b"unproven-primary".to_vec(),
+			Duration::from_millis(0),
+		);
 		tx.cancel_bare().await.unwrap();
-		assert!(!live.ended_since(since), "the abandoned commit may still land");
+		assert!(!live.ended_since(since), "the unproven commit may still land");
 		tokio::time::sleep(Duration::from_millis(100)).await;
-		assert!(!live.ended_since(since), "nor before its settle has elapsed");
-		tokio::time::sleep(Duration::from_millis(500)).await;
-		assert!(live.ended_since(since), "it has landed, or never will, once it has");
+		assert!(!live.ended_since(since), "and no wait ends the count — only proof does");
+		live.prove_finality(b"unproven-primary");
+		assert!(live.ended_since(since), "proven, the count ends at once");
 	}
 
 	/// A write set aside for a build and counted back in answers the epoch its snapshot was taken
