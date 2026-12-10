@@ -330,6 +330,46 @@ async fn finality_undecidable_fails_closed_contract(ds: Arc<Datastore>) {
 	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
 }
 
+/// The token names one barrier of one process generation: re-activation in the
+/// same process shares the generation bits and advances the epoch bits, while a
+/// different instance — what a restart is to the barrier — answers a token whose
+/// generation bits differ, so a continuity reader comparing tokens across a
+/// restart can never mistake two barriers for one.
+async fn generation_in_token_contract(ds: Arc<Datastore>) {
+	let first =
+		run_token(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 5s LEASE 30s", &Session::owner()).await;
+	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
+	let second =
+		run_token(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 5s LEASE 30s", &Session::owner()).await;
+	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
+	assert_eq!(
+		first >> 32,
+		second >> 32,
+		"two activations of one process must share the generation bits"
+	);
+	assert_ne!(first, second, "two activations must never share a token");
+
+	let restarted = Datastore::builder()
+		.without_maintenance_tasks()
+		.with_id(Uuid::new_v4())
+		.build_with_path("memory")
+		.await
+		.unwrap();
+	setup(&restarted).await;
+	let foreign = run_token(
+		&restarted,
+		"ALTER SYSTEM QUIESCE WRITES TIMEOUT 5s LEASE 30s",
+		&Session::owner(),
+	)
+	.await;
+	run(&restarted, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
+	assert_ne!(
+		first >> 32,
+		foreign >> 32,
+		"a different process generation must not answer the same generation bits"
+	);
+}
+
 async fn all_contracts(ds: Arc<Datastore>) {
 	quiesce_contract(Arc::clone(&ds)).await;
 	lease_lapse_contract(Arc::clone(&ds)).await;
@@ -337,6 +377,7 @@ async fn all_contracts(ds: Arc<Datastore>) {
 	release_mid_drain_contract(Arc::clone(&ds)).await;
 	finality_probe_release_contract(Arc::clone(&ds)).await;
 	finality_undecidable_fails_closed_contract(Arc::clone(&ds)).await;
+	generation_in_token_contract(Arc::clone(&ds)).await;
 	lease_irreversible_contract(Arc::clone(&ds)).await;
 	non_root_contract(ds).await;
 }
@@ -407,7 +448,67 @@ mod tikv {
 			.unwrap();
 		setup(&ds).await;
 		all_contracts(Arc::clone(&ds)).await;
-		timeout_fail_closed_contract(ds).await;
+		timeout_fail_closed_contract(Arc::clone(&ds)).await;
+		second_writer_invalidates_contract(ds).await;
+	}
+
+	/// The barrier covers one datastore's commits; a second writer joining the
+	/// store mid-drain writes past it, so the drain must invalidate the
+	/// quiescence the moment the joiner's heartbeat shows — answering nothing,
+	/// retiring the token, and refusing every later activation while the store
+	/// stays shared.
+	async fn second_writer_invalidates_contract(ds: Arc<Datastore>) {
+		// A stranded commit holds the drain open, so the activation is armed and
+		/// waiting when the second writer joins — the join lands inside the drain,
+		// not before it.
+		let (epoch, shard) = ds.live_writes_for_test().hold_commit_for_test();
+		let activation = {
+			let ds = Arc::clone(&ds);
+			tokio::spawn(async move {
+				run(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 10s LEASE 60s", &Session::owner())
+					.await
+			})
+		};
+		// Wait for the arm itself, not a guess at its timing: the join must land
+		// inside the drain, after the activation's own membership check has passed.
+		for _ in 0..100 {
+			if ds.live_writes_for_test().quiesce_token().is_some() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		assert!(ds.live_writes_for_test().quiesce_token().is_some(), "the activation never armed");
+
+		// A second writer comes online mid-drain: another datastore on the same
+		// endpoint heartbeats the shared membership, as booting one does.
+		let second = Datastore::builder()
+			.without_maintenance_tasks()
+			.with_id(Uuid::new_v4())
+			.build_with_path(ENDPOINT)
+			.await
+			.unwrap();
+		second.update_node().await.unwrap();
+
+		let error = activation
+			.await
+			.unwrap()
+			.expect_err("the drain answered with a second writer live in the store");
+		assert!(error.contains("single-writer"), "the violation must be named: {error}");
+
+		// The token is retired — the barrier is invalidated, not merely
+		/// unanswered: later writes are no longer refused, which is safe because
+		// the maintenance relying on continuity reads the invalidation from the
+		// missing or mismatched token and discards its work.
+		assert!(
+			ds.live_writes_for_test().quiesce_token().is_none(),
+			"the barrier must be invalidated once the single-writer condition breaks"
+		);
+		ds.live_writes_for_test().release_commit_for_test(epoch, shard);
+
+		// Re-activating while the second writer is live refuses outright.
+		let outcome =
+			run(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 5s LEASE 60s", &Session::owner()).await;
+		assert!(outcome.is_err(), "a new activation must refuse while the second writer is live");
 	}
 
 	/// The drain timeout is fail-closed while a commit is still landing: a

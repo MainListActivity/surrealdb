@@ -1009,6 +1009,20 @@ pub struct LiveWrites {
 	/// one uninterrupted quiescence. `u64::MAX` while none is armed — a valid
 	/// epoch is small enough never to reach it.
 	quiesce_since: AtomicU64,
+	/// The epoch the armed quiescence's drain waits through: the raw count epoch
+	/// the token embeds, kept alongside because the token's high bits are the
+	/// process generation, not the epoch.
+	quiesce_epoch: AtomicU64,
+	/// The wall-clock millisecond the armed quiescence was activated at, as the
+	/// node membership heartbeats date themselves: a writer joining the store
+	/// after the activation heartbeats at or after it, which is how a drain or a
+	/// re-issued activation knows the single-writer condition no longer holds.
+	quiesce_activated_wall_ms: AtomicU64,
+	/// This process's generation, mixed into the high bits of every quiescence
+	/// token: a restart re-activating a barrier answers a token whose generation
+	/// bits differ, so a continuity reader comparing tokens across a restart can
+	/// never mistake two barriers for one — however the low epoch bits collide.
+	generation: u32,
 	/// Serialises the check-and-arm of [`Self::arm_quiesce`]: two activations running
 	/// it at once would advance the epoch twice and answer two tokens for what the
 	/// store arms as one barrier — the second overwriting the first's `quiesce_since`,
@@ -1056,6 +1070,9 @@ impl Default for LiveWrites {
 			hold_wait_ms: AtomicU64::default(),
 			quiesce_deadline_nanos: AtomicU64::default(),
 			quiesce_since: AtomicU64::new(u64::MAX),
+			quiesce_epoch: AtomicU64::new(u64::MAX),
+			quiesce_activated_wall_ms: AtomicU64::new(0),
+			generation: uuid::Uuid::new_v4().as_u128() as u32 & 0x7FFF_FFFF,
 			quiesce_arm: parking_lot::Mutex::new(()),
 			pending_finality: parking_lot::Mutex::new(Vec::new()),
 		}
@@ -1634,7 +1651,7 @@ impl LiveWrites {
 	/// into the answered epoch or earlier is missed by the drain. The transient
 	/// refused-commit counts of writes opening after the advance accumulate in the new
 	/// epoch, where [`Self::commits_settled`] never reads them.
-	pub fn arm_quiesce(&self, lease: std::time::Duration) -> u64 {
+	pub fn arm_quiesce(&self, lease: std::time::Duration, activated_wall_ms: u64) -> u64 {
 		let _guard = self.quiesce_arm.lock();
 		if let Some(token) = self.quiesce_token() {
 			return token;
@@ -1643,14 +1660,23 @@ impl LiveWrites {
 		let deadline = Self::monotonic_nanos() + lease_nanos as u64;
 		self.quiesce_deadline_nanos.store(deadline, Ordering::SeqCst);
 		let since = self.advance();
-		self.quiesce_since.store(since, Ordering::SeqCst);
-		since
+		// The token embeds the epoch in its low bits and the process generation in
+		// its high bits, so no two activations answer the same one — not across a
+		// release or a lapsed lease, and not across a process restart, where the
+		// epoch alone could collide with the barrier the restart erased.
+		let token = ((self.generation as u64) << 32) | (since & 0xFFFF_FFFF);
+		self.quiesce_epoch.store(since, Ordering::SeqCst);
+		self.quiesce_activated_wall_ms.store(activated_wall_ms, Ordering::SeqCst);
+		self.quiesce_since.store(token, Ordering::SeqCst);
+		token
 	}
 
 	/// End a write quiescence now. Idempotent: with none running this is a no-op.
 	pub fn release_quiesce(&self) {
 		self.quiesce_deadline_nanos.store(0, Ordering::SeqCst);
 		self.quiesce_since.store(u64::MAX, Ordering::SeqCst);
+		self.quiesce_epoch.store(u64::MAX, Ordering::SeqCst);
+		self.quiesce_activated_wall_ms.store(0, Ordering::SeqCst);
 	}
 
 	/// The token of the quiescence currently armed, if one's lease has not
@@ -1666,6 +1692,21 @@ impl LiveWrites {
 			return None;
 		}
 		Some(since)
+	}
+
+	/// The raw epoch the armed quiescence's drain waits through — the count
+	/// epoch the token's low bits embed.
+	pub fn quiesce_epoch(&self) -> Option<u64> {
+		if self.quiesce_token().is_none() {
+			return None;
+		}
+		let epoch = self.quiesce_epoch.load(Ordering::SeqCst);
+		(epoch != u64::MAX).then_some(epoch)
+	}
+
+	/// The wall-clock millisecond the armed quiescence was activated at.
+	pub fn quiesce_activated_wall_ms(&self) -> u64 {
+		self.quiesce_activated_wall_ms.load(Ordering::SeqCst)
 	}
 
 	/// Whether write commits are currently refused by a write quiescence whose lease
