@@ -1544,9 +1544,8 @@ impl LiveWrites {
 	/// none it must wait for is missed.
 	pub fn activate_quiesce(&self, lease: std::time::Duration) -> u64 {
 		let since = self.advance();
-		let now = web_time::SystemTime::now()
-			.duration_since(web_time::UNIX_EPOCH)
-			.unwrap_or_default();
+		let now =
+			web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
 		let deadline = now.as_millis() as u64 + lease.as_millis() as u64;
 		self.quiesce_deadline_ms.store(deadline, Ordering::SeqCst);
 		since
@@ -1564,9 +1563,8 @@ impl LiveWrites {
 		if deadline == 0 {
 			return false;
 		}
-		let now = web_time::SystemTime::now()
-			.duration_since(web_time::UNIX_EPOCH)
-			.unwrap_or_default();
+		let now =
+			web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
 		now.as_millis() < deadline as u128
 	}
 

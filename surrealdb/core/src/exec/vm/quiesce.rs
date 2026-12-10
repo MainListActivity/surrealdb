@@ -10,11 +10,11 @@
 //! precondition of a backup export; the network fence around it is a client
 //! courtesy, this is the enforcement.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
+use crate::catalog::providers::NodeProvider;
 use crate::exec::ExecutionContext;
 use crate::kvs::TransactionType;
-use crate::catalog::providers::NodeProvider;
 use crate::kvs::write_barrier::exclude_after;
 use crate::val::Value;
 
@@ -83,8 +83,7 @@ pub(crate) async fn quiesce(
 			.duration_since(web_time::UNIX_EPOCH)
 			.unwrap_or_default()
 			.as_millis() as u64;
-		let excluded_before =
-			now_ms.saturating_sub(exclude_after(commit_bound).as_millis() as u64);
+		let excluded_before = now_ms.saturating_sub(exclude_after(commit_bound).as_millis() as u64);
 		let own = ctx.ctx().node_id();
 		for node in nodes.iter() {
 			if node.id != own && node.heartbeat.value >= excluded_before {

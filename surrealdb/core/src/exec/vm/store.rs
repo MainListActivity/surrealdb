@@ -4014,10 +4014,8 @@ fn speculative_skip(instr: &StoreInstr) -> bool {
 			| StoreInstr::SetQueryTimeout { .. }
 			| StoreInstr::Compact { .. }
 			| StoreInstr::CompactAll
-		| StoreInstr::QuiesceWrites {
-			..
-		}
-		| StoreInstr::UnquiesceWrites
+			| StoreInstr::QuiesceWrites { .. }
+			| StoreInstr::UnquiesceWrites
 			| StoreInstr::RetireIndexLocally { .. }
 			| StoreInstr::KillOnCommit { .. }
 			| StoreInstr::RefuseBlockingBuild { .. }

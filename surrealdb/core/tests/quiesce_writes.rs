@@ -122,11 +122,11 @@ async fn quiesce_contract(ds: Arc<Datastore>) {
 	// Writes flow again once released.
 	let before = committed.load(Ordering::Relaxed);
 	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert!(committed.load(Ordering::Relaxed) > before, "writes did not resume after UNQUIESCE");
 	assert!(
-		committed.load(Ordering::Relaxed) > before,
-		"writes did not resume after UNQUIESCE"
+		refused.load(Ordering::Relaxed) > 0,
+		"no write was ever refused, so the pressure never tested the barrier"
 	);
-	assert!(refused.load(Ordering::Relaxed) > 0, "no write was ever refused, so the pressure never tested the barrier");
 
 	stop.store(true, Ordering::Relaxed);
 	for writer in writers {
@@ -295,6 +295,4 @@ mod tikv {
 		run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
 		run(&ds, "CREATE t SET n = 1", &db_session()).await.unwrap();
 	}
-
-
 }

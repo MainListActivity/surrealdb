@@ -12,8 +12,8 @@ use crate::expr::statements::alter::AlterKind;
 /// - `compact`: runs a storage compaction across the entire datastore.
 /// - `compatibility`: sets the compatibility level a database created without one takes. Databases
 ///   that already exist keep theirs.
-/// - `quiesce_writes`: refuses every write commit until the lease lapses and answers once no
-///   write of before the quiescence can still land. `[timeout, lease]`, each optional.
+/// - `quiesce_writes`: refuses every write commit until the lease lapses and answers once no write
+///   of before the quiescence can still land. `[timeout, lease]`, each optional.
 /// - `unquiesce`: releases a write quiescence now; idempotent.
 pub struct AlterSystemStatement {
 	/// Global query timeout alteration. `Set` evaluates an expression to a
