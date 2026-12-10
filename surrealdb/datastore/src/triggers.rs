@@ -994,18 +994,27 @@ pub struct LiveWrites {
 	/// How long a write waits for a definition's transaction to end, in milliseconds, or 0 for
 	/// [`DEFINITION_HOLD_WAIT`] ([`Self::set_definition_hold_wait`]).
 	hold_wait_ms: AtomicU64,
-	/// Writes are refused at commit while this unix-epoch-milliseconds deadline is in the
-	/// future: the lease of a write quiescence (see [`Self::activate_quiesce`]). 0 while
+	/// Writes are refused at commit while this monotonic-nanoseconds deadline is in the
+	/// future: the lease of a write quiescence (see [`Self::arm_quiesce`]). 0 while
 	/// writes flow. The lease expires lazily — no task revokes it; the check at commit
 	/// admission reads the clock. A deadline in the past is no quiescence, so a crashed
 	/// operator never leaves the store refusing writes past the lease it asked for.
-	quiesce_deadline_ms: AtomicU64,
+	/// The clock is monotonic, not the wall clock: a wall-clock rewind cannot move a
+	/// deadline back into the future, so once a lease has lapsed its token never names
+	/// a barrier again — the lapse is irreversible by construction.
+	quiesce_deadline_nanos: AtomicU64,
 	/// The epoch [`Self::activate_quiesce`] answered for the quiescence currently
 	/// armed: its token. Every activation advances the epoch, so two activations
 	/// never share a token, and a read that finds the same token twice has found
 	/// one uninterrupted quiescence. `u64::MAX` while none is armed — a valid
 	/// epoch is small enough never to reach it.
 	quiesce_since: AtomicU64,
+	/// Serialises the check-and-arm of [`Self::arm_quiesce`]: two activations running
+	/// it at once would advance the epoch twice and answer two tokens for what the
+	/// store arms as one barrier — the second overwriting the first's `quiesce_since`,
+	/// and the first's drain answering a token the barrier no longer reports. Under
+	/// the lock one activation arms and every later one joins it.
+	quiesce_arm: parking_lot::Mutex<()>,
 }
 
 impl Default for LiveWrites {
@@ -1022,8 +1031,9 @@ impl Default for LiveWrites {
 			holds: Mutex::new(Vec::new()),
 			has_holds: AtomicBool::default(),
 			hold_wait_ms: AtomicU64::default(),
-			quiesce_deadline_ms: AtomicU64::default(),
+			quiesce_deadline_nanos: AtomicU64::default(),
 			quiesce_since: AtomicU64::new(u64::MAX),
+			quiesce_arm: parking_lot::Mutex::new(()),
 		}
 	}
 }
@@ -1554,32 +1564,47 @@ impl LiveWrites {
 		epoch
 	}
 
-	/// Begin a write quiescence: refuse every write commit admitted from now on until
-	/// the lease runs out, and answer the epoch a drain waits through.
+	/// Nanoseconds on a process-local monotonic clock: the timebase every quiescence
+	/// deadline is armed and read against. Monotonic by construction — unlike the wall
+	/// clock it never rewinds, so a lease deadline once in the past stays in the past,
+	/// and a wall-clock correction cannot reactivate a lapsed barrier.
+	fn monotonic_nanos() -> u64 {
+		static BASE: std::sync::OnceLock<web_time::Instant> = std::sync::OnceLock::new();
+		BASE.get_or_init(web_time::Instant::now).elapsed().as_nanos() as u64
+	}
+
+	/// Arm a write quiescence, or join the one already armed: refuse every write
+	/// commit admitted from now on until the lease runs out, and answer the token —
+	/// the epoch — a drain waits through. With one already armed whose lease holds,
+	/// answers its token unchanged: arming again would replace the token a reader of
+	/// continuity holds, and every activation advances the epoch, so no two activations
+	/// ever share a token.
 	///
-	/// The epoch is advanced first, so the write transactions the quiescence must wait
-	/// for are exactly those counted into the answered epoch or an earlier one, and the
-	/// transient refused-commit counts of writes opening after the advance accumulate in
-	/// the new epoch, where [`Self::commits_settled`] never reads them. The deadline is
-	/// armed after the advance and before the first drain read: a commit counts itself
-	/// as under way before it reads the deadline ([`Self::begin_commit`], and the
-	/// admission in `crate::tx::Transaction::admit_commit` reads it after
-	/// `begin_live_commit`), and the drain reads the commits under way after the
-	/// deadline is armed, so no commit the quiescence should refuse lands uncounted, and
-	/// none it must wait for is missed.
-	pub fn activate_quiesce(&self, lease: std::time::Duration) -> u64 {
+	/// The deadline is armed first, then the epoch advanced, then the token published —
+	/// one linearization order: a commit counted before the advance is in an epoch the
+	/// drain waits through and either reads the armed deadline (refused) or is counted
+	/// as under way (waited for); a commit counted after it necessarily reads the armed
+	/// deadline, because its counting is after the advance which is after the arming —
+	/// refused. No write commit admitted after this returns can land, and none counted
+	/// into the answered epoch or earlier is missed by the drain. The transient
+	/// refused-commit counts of writes opening after the advance accumulate in the new
+	/// epoch, where [`Self::commits_settled`] never reads them.
+	pub fn arm_quiesce(&self, lease: std::time::Duration) -> u64 {
+		let _guard = self.quiesce_arm.lock();
+		if let Some(token) = self.quiesce_token() {
+			return token;
+		}
+		let lease_nanos = lease.as_nanos().min(u64::MAX as u128 - Self::monotonic_nanos() as u128);
+		let deadline = Self::monotonic_nanos() + lease_nanos as u64;
+		self.quiesce_deadline_nanos.store(deadline, Ordering::SeqCst);
 		let since = self.advance();
-		let now =
-			web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
-		let deadline = now.as_millis() as u64 + lease.as_millis() as u64;
-		self.quiesce_deadline_ms.store(deadline, Ordering::SeqCst);
 		self.quiesce_since.store(since, Ordering::SeqCst);
 		since
 	}
 
 	/// End a write quiescence now. Idempotent: with none running this is a no-op.
 	pub fn release_quiesce(&self) {
-		self.quiesce_deadline_ms.store(0, Ordering::SeqCst);
+		self.quiesce_deadline_nanos.store(0, Ordering::SeqCst);
 		self.quiesce_since.store(u64::MAX, Ordering::SeqCst);
 	}
 
@@ -1601,13 +1626,11 @@ impl LiveWrites {
 	/// Whether write commits are currently refused by a write quiescence whose lease
 	/// has not expired.
 	pub fn quiesce_active(&self) -> bool {
-		let deadline = self.quiesce_deadline_ms.load(Ordering::SeqCst);
+		let deadline = self.quiesce_deadline_nanos.load(Ordering::SeqCst);
 		if deadline == 0 {
 			return false;
 		}
-		let now =
-			web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
-		now.as_millis() < deadline as u128
+		Self::monotonic_nanos() < deadline
 	}
 
 	/// The epoch a write quiescence currently armed waits through and the commits of

@@ -206,9 +206,90 @@ async fn non_root_contract(ds: Arc<Datastore>) {
 	assert!(!error.contains("parse"), "the failure must be permission, not syntax: {error}");
 }
 
+/// Concurrent activations arm one barrier: every one of them answers the same
+/// token. The check-and-arm is serialised inside the datastore — without that,
+/// two activations racing the None read would advance the epoch twice and the
+/// loser's drain would answer a token the barrier no longer reports: a backup
+/// comparing its start and end tokens would fail closed on nothing, and the
+/// epochs the two drains wait through would disagree about which writes count.
+async fn concurrent_activation_contract(ds: Arc<Datastore>) {
+	let mut arms = Vec::new();
+	for _ in 0..8 {
+		let ds = Arc::clone(&ds);
+		arms.push(tokio::spawn(async move {
+			run_token(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 10s LEASE 60s", &Session::owner())
+				.await
+		}));
+	}
+	let mut tokens = Vec::new();
+	for arm in arms {
+		tokens.push(arm.await.unwrap());
+	}
+	assert!(
+		tokens.windows(2).all(|pair| pair[0] == pair[1]),
+		"concurrent activations answered different tokens: {tokens:?}"
+	);
+	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
+}
+
+/// A drain whose barrier is released while it waits answers nothing: the
+/// counts settling say nothing about whether the token still names an armed
+/// barrier, and an answer made after the release would certify continuity the
+/// store no longer enforces. The drain must notice — before the answer, and
+/// even mid-wait — and fail closed.
+async fn release_mid_drain_contract(ds: Arc<Datastore>) {
+	// A commit that settles only once released by hand: the drain parks on it
+	// long enough for the release below to land mid-wait.
+	let (epoch, shard) = ds.live_writes_for_test().hold_commit_for_test();
+	let drained = {
+		let ds = Arc::clone(&ds);
+		tokio::spawn(async move {
+			run(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 30s LEASE 60s", &Session::owner()).await
+		})
+	};
+	// Let the drain arm and park on the phantom commit.
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
+	// Now the counts can settle: if the drain answered here, its token would
+	// name a barrier already gone — the exact lie the re-verification exists
+	// to refuse.
+	ds.live_writes_for_test().release_commit_for_test(epoch, shard);
+	let outcome = drained.await.unwrap();
+	let error = outcome.expect_err("the drain answered after its barrier was released");
+	assert!(
+		error.contains("released") || error.contains("lapsed"),
+		"the refusal must say the barrier is gone: {error}"
+	);
+}
+
+/// A lapsed lease never names a barrier again: after the lapse, re-issuing the
+/// statement arms a new activation — with a token the epoch advance makes
+/// different — rather than reporting the dead one. A re-report would let a
+/// continuity check read the same token across the lapse and pass over the
+/// writes it let through. The clock the lease is read against is monotonic, so
+/// no wall-clock correction can move the deadline back into the future either.
+async fn lease_irreversible_contract(ds: Arc<Datastore>) {
+	let first =
+		run_token(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 1s LEASE 2s", &Session::owner()).await;
+	tokio::time::sleep(Duration::from_millis(2600)).await;
+	// Writes flow again — the barrier is truly gone, not just unreported.
+	run(&ds, "CREATE t SET n = 1", &db_session())
+		.await
+		.unwrap_or_else(|error| panic!("writes did not resume as the lease lapsed: {error}"));
+	// Re-issuing after the lapse must arm anew: same token would mean the dead
+	// barrier is still being reported.
+	let second =
+		run_token(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 5s LEASE 30s", &Session::owner()).await;
+	assert_ne!(first, second, "a lapsed token was re-reported — the lapse is reversible");
+	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
+}
+
 async fn all_contracts(ds: Arc<Datastore>) {
 	quiesce_contract(Arc::clone(&ds)).await;
 	lease_lapse_contract(Arc::clone(&ds)).await;
+	concurrent_activation_contract(Arc::clone(&ds)).await;
+	release_mid_drain_contract(Arc::clone(&ds)).await;
+	lease_irreversible_contract(Arc::clone(&ds)).await;
 	non_root_contract(ds).await;
 }
 

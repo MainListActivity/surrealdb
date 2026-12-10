@@ -107,18 +107,39 @@ pub(crate) async fn quiesce(
 	// Re-issuing while one is armed does not arm a second one: it waits through
 	// the armed activation's own drain and answers its token — re-arming would
 	// replace the token a reader of continuity holds, and skipping the drain
-	// would answer before the writes older than the barrier have settled.
-	let since = match live.quiesce_token() {
-		Some(token) => token,
-		None => live.activate_quiesce(lease),
-	};
+	// would answer before the writes older than the barrier have settled. The
+	// check-and-arm is serialised inside, so concurrent activations cannot
+	// advance the epoch twice over one barrier.
+	let since = live.arm_quiesce(lease);
 	let began = web_time::Instant::now();
 	loop {
+		// The drain answers for one activation only. If the barrier it armed is
+		// gone — released, or its lease lapsed — the writes the drain was
+		// counting are no longer the boundary the answer would claim: writes
+		// flow again regardless of what the drain settles. Answer nothing.
+		if live.quiesce_token() != Some(since) {
+			bail!(
+				"the quiescence was released or its lease lapsed while the drain waited; \
+				 no answer is made — fail-closed, the maintenance this covers must not \
+				 run on a token that no longer names an armed barrier"
+			);
+		}
 		// A commit counted itself as under way before it read the armed
 		// quiescence, and the quiescence was armed before this read: one of the
 		// two sees the other, so `commits_settled` passing means no write of
 		// before the quiescence can still land, and every later one is refused.
 		if live.commits_settled(since) {
+			// Re-verify before answering: the wait above can span a release and
+			// even a re-activation, and the counts do not say so — only the
+			// token does. The answer claims this activation's barrier is armed
+			// and drained; it must be true at the answer, not only mid-wait.
+			if live.quiesce_token() != Some(since) {
+				bail!(
+					"the quiescence was released or its lease lapsed before the drain \
+					 answered; no answer is made — fail-closed, the maintenance this \
+					 covers must not run on a token that no longer names an armed barrier"
+				);
+			}
 			return Ok(Value::from(since as i64));
 		}
 		if began.elapsed() >= timeout {
