@@ -331,6 +331,8 @@ pub(super) fn plan_alter<'e>(
 					query_timeout,
 					compact: stmt.compact,
 					compatibility: stmt.compatibility,
+					quiesce_writes: stmt.quiesce_writes,
+					unquiesce: stmt.unquiesce,
 				},
 				false,
 			)

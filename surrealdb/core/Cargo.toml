@@ -400,6 +400,11 @@ name = "native_quota_backends"
 path = "tests/native_quota_backends.rs"
 required-features = ["test-hooks"]
 
+[[test]]
+name = "quiesce_writes"
+path = "tests/quiesce_writes.rs"
+required-features = ["test-hooks"]
+
 [[bench]]
 name = "allocator"
 harness = false

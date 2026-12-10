@@ -995,6 +995,12 @@ pub struct LiveWrites {
 	/// How long a write waits for a definition's transaction to end, in milliseconds, or 0 for
 	/// [`DEFINITION_HOLD_WAIT`] ([`Self::set_definition_hold_wait`]).
 	hold_wait_ms: AtomicU64,
+	/// Writes are refused at commit while this unix-epoch-milliseconds deadline is in the
+	/// future: the lease of a write quiescence (see [`Self::activate_quiesce`]). 0 while
+	/// writes flow. The lease expires lazily — no task revokes it; the check at commit
+	/// admission reads the clock. A deadline in the past is no quiescence, so a crashed
+	/// operator never leaves the store refusing writes past the lease it asked for.
+	quiesce_deadline_ms: AtomicU64,
 }
 
 /// A table a fence refuses the writes of.
@@ -1521,6 +1527,55 @@ impl LiveWrites {
 		let epoch = self.epoch.load(Ordering::SeqCst);
 		epochs.entry(epoch).or_default().open += 1;
 		epoch
+	}
+
+	/// Begin a write quiescence: refuse every write commit admitted from now on until
+	/// the lease runs out, and answer the epoch a drain waits through.
+	///
+	/// The epoch is advanced first, so the write transactions the quiescence must wait
+	/// for are exactly those counted into the answered epoch or an earlier one, and the
+	/// transient refused-commit counts of writes opening after the advance accumulate in
+	/// the new epoch, where [`Self::commits_settled`] never reads them. The deadline is
+	/// armed after the advance and before the first drain read: a commit counts itself
+	/// as under way before it reads the deadline ([`Self::begin_commit`], and the
+	/// admission in `crate::tx::Transaction::admit_commit` reads it after
+	/// `begin_live_commit`), and the drain reads the commits under way after the
+	/// deadline is armed, so no commit the quiescence should refuse lands uncounted, and
+	/// none it must wait for is missed.
+	pub fn activate_quiesce(&self, lease: std::time::Duration) -> u64 {
+		let since = self.advance();
+		let now = web_time::SystemTime::now()
+			.duration_since(web_time::UNIX_EPOCH)
+			.unwrap_or_default();
+		let deadline = now.as_millis() as u64 + lease.as_millis() as u64;
+		self.quiesce_deadline_ms.store(deadline, Ordering::SeqCst);
+		since
+	}
+
+	/// End a write quiescence now. Idempotent: with none running this is a no-op.
+	pub fn release_quiesce(&self) {
+		self.quiesce_deadline_ms.store(0, Ordering::SeqCst);
+	}
+
+	/// Whether write commits are currently refused by a write quiescence whose lease
+	/// has not expired.
+	pub fn quiesce_active(&self) -> bool {
+		let deadline = self.quiesce_deadline_ms.load(Ordering::SeqCst);
+		if deadline == 0 {
+			return false;
+		}
+		let now = web_time::SystemTime::now()
+			.duration_since(web_time::UNIX_EPOCH)
+			.unwrap_or_default();
+		now.as_millis() < deadline as u128
+	}
+
+	/// The epoch a write quiescence currently armed waits through and the commits of
+	/// write transactions counted into it or earlier have all ended, if a drain of
+	/// `since` has completed: none of their commits is under way, so with every later
+	/// commit refused no write can still land from before the quiescence began.
+	pub fn quiesce_drained(&self, since: u64) -> bool {
+		self.commits_settled(since)
 	}
 
 	/// Count a write transaction counted into `epoch`, in `shard`, out again.

@@ -3810,7 +3810,15 @@ impl Ddl<'_, '_> {
 				query_timeout,
 				compact,
 				compatibility,
-			} => self.alter_system(query_timeout, *compact, *compatibility),
+				quiesce_writes,
+				unquiesce,
+			} => self.alter_system(
+				query_timeout,
+				*compact,
+				*compatibility,
+				*quiesce_writes,
+				*unquiesce,
+			),
 			AlterObject::Table(table) => self.alter_table(attrs, table),
 			AlterObject::Api {
 				path,
@@ -3960,10 +3968,21 @@ impl Ddl<'_, '_> {
 		query_timeout: &AlterKind<OperandSlot>,
 		compact: bool,
 		compatibility: Option<u8>,
+		quiesce_writes: Option<(Option<std::time::Duration>, Option<std::time::Duration>)>,
+		unquiesce: bool,
 	) -> Result<(), IrError> {
 		self.guard()?;
 		if compact {
 			self.store(StoreInstr::CompactAll);
+		}
+		if let Some((timeout, lease)) = quiesce_writes {
+			self.store(StoreInstr::QuiesceWrites {
+				timeout,
+				lease,
+			});
+		}
+		if unquiesce {
+			self.store(StoreInstr::UnquiesceWrites);
 		}
 		let timeout = match query_timeout {
 			AlterKind::None => None,

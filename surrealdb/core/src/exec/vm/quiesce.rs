@@ -1,0 +1,128 @@
+//! The write quiescence maintenance operation behind `ALTER SYSTEM QUIESCE WRITES`
+//! and `ALTER SYSTEM UNQUIESCE`.
+//!
+//! A quiescence is the datastore's write barrier raised as an operator primitive:
+//! once armed, every write commit is refused with a retryable conflict until the
+//! lease lapses or `UNQUIESCE` releases it, and the statement answers only once
+//! no write transaction that opened before it began can still land a commit —
+//! including a commit abandoned mid-flight, which the datastore keeps counting
+//! as under way while the storage may still land it. That is the consistency
+//! precondition of a backup export; the network fence around it is a client
+//! courtesy, this is the enforcement.
+
+use anyhow::{bail, Result};
+
+use crate::exec::ExecutionContext;
+use crate::kvs::TransactionType;
+use crate::catalog::providers::NodeProvider;
+use crate::kvs::write_barrier::exclude_after;
+use crate::val::Value;
+
+/// How long a drain waits for the writes older than it when the statement
+/// carries no `TIMEOUT`.
+const DEFAULT_QUIESCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long writes stay refused when the statement carries no `LEASE`: long
+/// enough for the maintenance the quiescence covers, short enough that an
+/// operator crash cannot refuse writes past it.
+const DEFAULT_QUIESCE_LEASE: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// How often a drain polls the commits under way.
+const DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// How long the node membership read may take before the arming refuses: long
+/// enough for a healthy store, short enough that a wedged one tells the
+/// operator rather than hanging the maintenance.
+const NODE_CHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `QUIESCE WRITES [TIMEOUT t] [LEASE l]`: arm the barrier and wait out the
+/// drain. A timeout is fail-closed: the barrier stays armed — writes remain
+/// refused — and the error says so, because a backup must not run on a store
+/// writes may still reach, and the operator regains writes either by
+/// `UNQUIESCE` or by the lease lapsing.
+pub(crate) async fn quiesce(
+	ctx: &ExecutionContext,
+	timeout: Option<std::time::Duration>,
+	lease: Option<std::time::Duration>,
+) -> Result<Value> {
+	let timeout = timeout.unwrap_or(DEFAULT_QUIESCE_TIMEOUT);
+	let lease = lease.unwrap_or(DEFAULT_QUIESCE_LEASE);
+	if lease < timeout {
+		bail!(
+			"a quiescence lease {lease:?} shorter than its drain timeout {timeout:?} would \
+			 release writes while the drain is still waiting"
+		);
+	}
+	let factory = ctx.ctx().try_get_transaction_factory()?;
+	let sequences = ctx.ctx().try_get_sequences()?.clone();
+
+	// The barrier covers this datastore's commits. On a store other nodes write
+	// too, their commits are not this datastore's to refuse, so the drain could
+	// answer while a write of theirs still lands: refuse to arm at all while a
+	// live node besides this one answers for the store.
+	// The check reads the store, so it is bounded: a store too slow to answer
+	// cannot be verified single-node, and refusing to arm is the closed side of
+	// that failure — the operator arms nothing rather than a backup lying.
+	{
+		let nodes = match common::time::timeout(NODE_CHECK_BOUND, async {
+			let tx = factory.transaction(TransactionType::Read, sequences).await?;
+			let nodes = catch!(tx, tx.all_nodes().await);
+			let commit_bound = tx.write_commit_bound();
+			tx.cancel().await?;
+			Ok::<_, anyhow::Error>((nodes, commit_bound))
+		})
+		.await
+		{
+			Ok(inside) => inside?,
+			Err(_) => bail!(
+				"the node membership read did not answer within {NODE_CHECK_BOUND:?}; whether 				 other live nodes write this store is unknown, so no quiescence is armed"
+			),
+		};
+		let (nodes, commit_bound) = nodes;
+		let now_ms = web_time::SystemTime::now()
+			.duration_since(web_time::UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_millis() as u64;
+		let excluded_before =
+			now_ms.saturating_sub(exclude_after(commit_bound).as_millis() as u64);
+		let own = ctx.ctx().node_id();
+		for node in nodes.iter() {
+			if node.id != own && node.heartbeat.value >= excluded_before {
+				bail!(
+					"a live node {} besides this one writes the store; a write quiescence \
+					 covers one datastore's commits and cannot still the store",
+					node.id
+				);
+			}
+		}
+	}
+
+	let live = factory.live_writes();
+	let since = live.activate_quiesce(lease);
+	let began = web_time::Instant::now();
+	loop {
+		// A commit counted itself as under way before it read the armed
+		// quiescence, and the quiescence was armed before this read: one of the
+		// two sees the other, so `commits_settled` passing means no write of
+		// before the quiescence can still land, and every later one is refused.
+		if live.commits_settled(since) {
+			return Ok(Value::None);
+		}
+		if began.elapsed() >= timeout {
+			bail!(
+				"the write drain did not settle within {timeout:?}; writes remain quiesced \
+				 until the lease lapses or `ALTER SYSTEM UNQUIESCE` runs — fail-closed, \
+				 the maintenance this covers must not run"
+			);
+		}
+		common::time::sleep(DRAIN_POLL).await;
+	}
+}
+
+/// `UNQUIESCE`: release the barrier now. Idempotent — with none armed this is
+/// a no-op — so a recovering operator cannot fail it.
+pub(crate) async fn unquiesce(ctx: &ExecutionContext) -> Result<Value> {
+	let factory = ctx.ctx().try_get_transaction_factory()?;
+	factory.live_writes().release_quiesce();
+	Ok(Value::None)
+}
