@@ -8058,6 +8058,11 @@ impl Transaction {
 		};
 		if matches!(committed, Err(KvsError::CommitOutcomeUnknown(_))) {
 			self.hold_epochs_unsettled(self.hold_epochs());
+			// The backend reporting the outcome unknown before the outer bound is
+			// the same hazard as the outer timeout: the store may still land the
+			// commit, so the data-write epoch stays counted until finality is
+			// proven — as it already is when the outer bound fires first.
+			self.hold_commit_until_proven();
 		}
 		self.end_live_write();
 		committed
@@ -8104,6 +8109,27 @@ impl Transaction {
 	/// under way in its epoch for `settle` ([`crate::triggers::ABANDONED_COMMIT_SETTLE`]), since
 	/// the storage may still land it: this node answers no write barrier that would pass it before
 	/// then.
+	/// Hold this transaction's commit, whose outcome the store could not report,
+	/// counted as under way until a probe of its primary key proves the outcome
+	/// fixed — the lock resolved or nothing the dead driver could still land.
+	/// Nothing written means nothing can land, so no hold is taken.
+	fn hold_commit_until_proven(&self) {
+		let epoch = self.live_write_epoch.load(Ordering::SeqCst);
+		if epoch == NO_LIVE_EPOCH {
+			return;
+		}
+		let key = self.tr.written.lock().first_key().map(|key| key.to_vec());
+		let Some(key) = key else {
+			return;
+		};
+		self.triggers.live_writes.hold_commit_until_proven(
+			epoch,
+			self.live_shard,
+			key,
+			crate::triggers::ABANDONED_COMMIT_SETTLE,
+		);
+	}
+
 	fn hold_abandoned_commit(&self, settle: std::time::Duration) {
 		let epoch = self.live_write_epoch.load(Ordering::SeqCst);
 		if epoch == NO_LIVE_EPOCH {
@@ -8187,7 +8213,7 @@ impl Transaction {
 			Ok(committed) => committed,
 			Err(_) => {
 				self.hold_epochs_unsettled(held);
-				self.hold_abandoned_commit(crate::triggers::ABANDONED_COMMIT_SETTLE);
+				self.hold_commit_until_proven();
 				self.end_live_write();
 				Err(KvsError::CommitOutcomeUnknown(format!(
 					"the commit did not return within {bound:?}"

@@ -1015,6 +1015,29 @@ pub struct LiveWrites {
 	/// and the first's drain answering a token the barrier no longer reports. Under
 	/// the lock one activation arms and every later one joins it.
 	quiesce_arm: parking_lot::Mutex<()>,
+	/// Commits whose outcome the store could not report, each held counted as
+	/// under way until a probe proves its finality: the key is the commit's
+	/// primary — the transaction client's first buffered write — whose lock a
+	/// probe read forces to be resolved once its TTL has run, fixing the whole
+	/// transaction's fate; or finds neither lock nor write, meaning the commit
+	/// never reached the store and never will without its dead driver. A drain
+	/// does not pass while one is unproven: finality unknown is finality
+	/// unproven, and the maintenance the drain answers for must not run on it.
+	pending_finality: parking_lot::Mutex<Vec<PendingFinality>>,
+}
+
+/// A commit held for proof of finality. See [`LiveWrites::pending_finality`].
+pub struct PendingFinality {
+	/// The commit primary key a probe reads.
+	pub key: Vec<u8>,
+	epoch: u64,
+	shard: LiveShard,
+	/// The monotonic nanos before which probing is pointless: the lock TTL the
+	/// transaction client arms — 20s, `MAX_TTL` in the client — plus margin, so
+	/// a prewrite stranded in flight lands inside it. Before it a probe can
+	/// find a live lock whose resolution has not yet been forced; after it the
+	/// probe's answer is final.
+	pub not_before_nanos: u64,
 }
 
 impl Default for LiveWrites {
@@ -1034,6 +1057,7 @@ impl Default for LiveWrites {
 			quiesce_deadline_nanos: AtomicU64::default(),
 			quiesce_since: AtomicU64::new(u64::MAX),
 			quiesce_arm: parking_lot::Mutex::new(()),
+			pending_finality: parking_lot::Mutex::new(Vec::new()),
 		}
 	}
 }
@@ -1140,6 +1164,15 @@ impl DefinitionHold {
 pub struct WrittenTables {
 	/// The encoded root of each table written.
 	roots: Vec<Vec<u8>>,
+	/// The first key a write was recorded for: on a store whose transaction
+	/// client picks the first buffered write as the commit primary — TiKV's
+	/// client does — this is the primary, whose commit record decides the
+	/// whole transaction's fate. A finality probe of an abandoned commit
+	/// reads it: resolving its lock forces the primary's status to be
+	/// determined, and finding neither lock nor write after the prewrite
+	/// could still be in flight means the transaction can never commit —
+	/// either way the outcome is fixed.
+	first_key: Option<Vec<u8>>,
 	/// Whether a write may have reached any table.
 	every: bool,
 	/// Whether a write may have reached a durable index build state key
@@ -1173,6 +1206,9 @@ impl WrittenTables {
 	/// write has returned, whatever it returned.
 	#[must_use]
 	pub fn note_key(&mut self, key: &[u8]) -> bool {
+		if self.first_key.is_none() {
+			self.first_key = Some(key.to_vec());
+		}
 		if self.every {
 			return false;
 		}
@@ -1193,6 +1229,12 @@ impl WrittenTables {
 			}
 			None => false,
 		}
+	}
+
+	/// The first key a write was recorded for, if any: the commit primary on a
+	/// store whose client primaries the first buffered write.
+	pub fn first_key(&self) -> Option<&[u8]> {
+		self.first_key.as_deref()
 	}
 
 	/// Whether a key of `table` was recorded as written.
@@ -1243,6 +1285,9 @@ impl WrittenTables {
 	/// [`Self::note_key`].
 	#[must_use]
 	pub fn note_range(&mut self, start: &[u8], end: &[u8]) -> bool {
+		if self.first_key.is_none() {
+			self.first_key = Some(start.to_vec());
+		}
 		if self.every || start >= end {
 			return false;
 		}
@@ -1657,6 +1702,54 @@ impl LiveWrites {
 	#[cfg(any(test, feature = "test-hooks"))]
 	pub fn release_commit_for_test(&self, epoch: u64, shard: LiveShard) {
 		self.end_commit(epoch, shard);
+	}
+
+	/// Hold a commit counted as under way until a probe proves its finality:
+	/// counted exactly as a stranded commit is, but released by proof rather
+	/// than by a wait. `ttl` is the lock TTL the probe waits before concluding.
+	pub fn hold_commit_until_proven(
+		&self,
+		epoch: u64,
+		shard: LiveShard,
+		key: Vec<u8>,
+		ttl: std::time::Duration,
+	) {
+		self.counts(shard).lock().entry(epoch).or_default().committing += 1;
+		let not_before_nanos =
+			Self::monotonic_nanos() + ttl.as_nanos().min(u64::MAX as u128) as u64;
+		self.pending_finality.lock().push(PendingFinality {
+			key,
+			epoch,
+			shard,
+			not_before_nanos,
+		});
+	}
+
+	/// The primary keys awaiting proof, each with whether its TTL has run —
+	/// what a drain probes. Only a probe of one whose TTL has run may conclude.
+	pub fn pending_finality(&self) -> Vec<(Vec<u8>, bool)> {
+		let now = Self::monotonic_nanos();
+		self.pending_finality
+			.lock()
+			.iter()
+			.map(|pending| (pending.key.clone(), now >= pending.not_before_nanos))
+			.collect()
+	}
+
+	/// Count the commit whose probe read `key` as proven: the read forced its
+	/// lock's resolution or found nothing the dead driver could still land —
+	/// either way the outcome is fixed, so the hold ends.
+	pub fn prove_finality(&self, key: &[u8]) {
+		let found = {
+			let mut pending = self.pending_finality.lock();
+			pending
+				.iter()
+				.position(|pending| pending.key == key)
+				.map(|position| pending.remove(position))
+		};
+		if let Some(found) = found {
+			self.end_commit(found.epoch, found.shard);
+		}
 	}
 
 	/// Count a write transaction counted into `epoch`, in `shard`, out again.

@@ -72,7 +72,7 @@ pub(crate) async fn quiesce(
 	// that failure — the operator arms nothing rather than a backup lying.
 	{
 		let nodes = match common::time::timeout(NODE_CHECK_BOUND, async {
-			let tx = factory.transaction(TransactionType::Read, sequences).await?;
+			let tx = factory.transaction(TransactionType::Read, sequences.clone()).await?;
 			let nodes = catch!(tx, tx.all_nodes().await);
 			let commit_bound = tx.write_commit_bound();
 			tx.cancel().await?;
@@ -123,6 +123,28 @@ pub(crate) async fn quiesce(
 				 no answer is made — fail-closed, the maintenance this covers must not \
 				 run on a token that no longer names an armed barrier"
 			);
+		}
+		// Commits whose outcome the store could not report hold their count
+		// until a probe proves finality. The probe reads the commit's primary:
+		// once the lock's TTL has run the read forces its resolution — committed
+		// or rolled back, either way fixed — or finds nothing the dead driver
+		// could still land. A read that cannot conclude — the store degraded,
+		// the TTL not yet run — proves nothing, and the count stays held: the
+		// drain does not pass on an unknown outcome, it waits for proof or the
+		// timeout fails closed.
+		for (key, ready) in live.pending_finality() {
+			if !ready {
+				continue;
+			}
+			let probe = async {
+				let tx = factory.transaction(TransactionType::Read, sequences.clone()).await?;
+				let verdict = tx.get(key.clone().into(), None).await;
+				tx.cancel().await?;
+				verdict
+			};
+			if let Ok(Ok(_)) = common::time::timeout(NODE_CHECK_BOUND, probe).await {
+				live.prove_finality(&key);
+			}
 		}
 		// A commit counted itself as under way before it read the armed
 		// quiescence, and the quiescence was armed before this read: one of the

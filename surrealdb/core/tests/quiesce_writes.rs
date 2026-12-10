@@ -284,11 +284,59 @@ async fn lease_irreversible_contract(ds: Arc<Datastore>) {
 	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
 }
 
+/// A commit whose outcome the store could not report holds its count until a
+/// probe of its primary key proves finality — released by evidence, not by a
+/// fixed wait. Here the key never lands (the dead driver's commit never
+/// reached the store), the TTL is short, and the drain must wait out the TTL
+/// and then pass promptly: proof-driven, neither instant nor the timeout.
+async fn finality_probe_release_contract(ds: Arc<Datastore>) {
+	let (epoch, shard) = ds.live_writes_for_test().hold_commit_for_test();
+	ds.live_writes_for_test().release_commit_for_test(epoch, shard);
+	let key = b"finality-probe-key-never-written".to_vec();
+	ds.live_writes_for_test().hold_commit_until_proven(epoch, shard, key, Duration::from_secs(1));
+	let start = std::time::Instant::now();
+	let token =
+		run_token(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 8s LEASE 60s", &Session::owner()).await;
+	let elapsed = start.elapsed();
+	assert!(
+		elapsed >= Duration::from_millis(800),
+		"the drain passed in {elapsed:?} — before the probe could conclude, so the count was not held"
+	);
+	assert!(
+		elapsed < Duration::from_secs(6),
+		"the drain took {elapsed:?} — the proof did not release it; only the timeout would"
+	);
+	assert!(token > 0, "the drain must answer its token once finality is proven");
+	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
+}
+
+/// Finality that cannot be decided inside the drain's timeout fails closed:
+/// the drain does not answer, so the maintenance it guards must not start.
+async fn finality_undecidable_fails_closed_contract(ds: Arc<Datastore>) {
+	let (epoch, shard) = ds.live_writes_for_test().hold_commit_for_test();
+	ds.live_writes_for_test().release_commit_for_test(epoch, shard);
+	let key = b"finality-undecidable-key".to_vec();
+	ds.live_writes_for_test().hold_commit_until_proven(
+		epoch,
+		shard,
+		key.clone(),
+		Duration::from_secs(30),
+	);
+	let outcome =
+		run(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 2s LEASE 60s", &Session::owner()).await;
+	let error = outcome.expect_err("the drain answered while finality was still undecidable");
+	assert!(error.contains("did not settle"), "the undecidable drain must fail closed: {error}");
+	ds.live_writes_for_test().prove_finality(&key);
+	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
+}
+
 async fn all_contracts(ds: Arc<Datastore>) {
 	quiesce_contract(Arc::clone(&ds)).await;
 	lease_lapse_contract(Arc::clone(&ds)).await;
 	concurrent_activation_contract(Arc::clone(&ds)).await;
 	release_mid_drain_contract(Arc::clone(&ds)).await;
+	finality_probe_release_contract(Arc::clone(&ds)).await;
+	finality_undecidable_fails_closed_contract(Arc::clone(&ds)).await;
 	lease_irreversible_contract(Arc::clone(&ds)).await;
 	non_root_contract(ds).await;
 }
