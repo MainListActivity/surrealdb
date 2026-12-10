@@ -1578,6 +1578,24 @@ impl LiveWrites {
 		self.commits_settled(since)
 	}
 
+	/// Count a commit as under way in the current epoch without any real transaction,
+	/// answering the epoch and shard [`Self::release_commit_for_test`] ends the count with:
+	/// a test harness holds the count so a write quiescence drain cannot settle for exactly
+	/// as long as a storage engine too slow to land a real commit would hold it.
+	#[cfg(any(test, feature = "test-hooks"))]
+	pub fn hold_commit_for_test(&self) -> (u64, LiveShard) {
+		let shard = LiveShard::default();
+		let epoch = self.epoch.load(Ordering::SeqCst);
+		self.counts(shard).lock().entry(epoch).or_default().committing += 1;
+		(epoch, shard)
+	}
+
+	/// End a count [`Self::hold_commit_for_test`] began.
+	#[cfg(any(test, feature = "test-hooks"))]
+	pub fn release_commit_for_test(&self, epoch: u64, shard: LiveShard) {
+		self.end_commit(epoch, shard);
+	}
+
 	/// Count a write transaction counted into `epoch`, in `shard`, out again.
 	pub(crate) fn close(&self, epoch: u64, shard: LiveShard) {
 		let mut epochs = self.counts(shard).lock();

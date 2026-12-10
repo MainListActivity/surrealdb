@@ -2124,6 +2124,15 @@ impl Datastore {
 	/// id, index builder, index stores, datastore cache, sequences, and other
 	/// process-local caches. Tests that exercise cluster liveness should call
 	/// [`Self::insert_node`] for both the original datastore and the fork.
+	/// The write-count tracker a write quiescence drains on, for test harnesses
+	/// holding a drain open deterministically through
+	/// [`surrealdb_datastore::triggers::LiveWrites::hold_commit_for_test`].
+	#[cfg(any(test, feature = "test-hooks"))]
+	#[doc(hidden)]
+	pub fn live_writes_for_test(&self) -> &surrealdb_datastore::triggers::LiveWrites {
+		self.transaction_factory.live_writes()
+	}
+
 	#[cfg(any(test, feature = "test-hooks"))]
 	#[doc(hidden)]
 	pub fn fork_for_test_with_node_id(&self, id: Uuid) -> Self {

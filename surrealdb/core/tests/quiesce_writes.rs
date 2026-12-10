@@ -171,7 +171,6 @@ async fn non_root_contract(ds: Arc<Datastore>) {
 }
 
 async fn all_contracts(ds: Arc<Datastore>) {
-	setup(&ds).await;
 	quiesce_contract(Arc::clone(&ds)).await;
 	lease_lapse_contract(Arc::clone(&ds)).await;
 	non_root_contract(ds).await;
@@ -189,6 +188,7 @@ mod mem {
 			.build_with_path("memory")
 			.await
 			.unwrap();
+		setup(&ds).await;
 		all_contracts(ds).await;
 	}
 }
@@ -228,6 +228,9 @@ mod tikv {
 		builder.shutdown().await.unwrap();
 	}
 
+	/// One sequential test per disposable store: the contracts share the
+	/// keyspace, so running them in parallel tests would reset the store under
+	/// each other.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn quiesce_writes_contracts() {
 		reset_store().await;
@@ -237,30 +240,21 @@ mod tikv {
 			.build_with_path(ENDPOINT)
 			.await
 			.unwrap();
-		all_contracts(ds).await;
+		setup(&ds).await;
+		all_contracts(Arc::clone(&ds)).await;
+		timeout_fail_closed_contract(ds).await;
 	}
 
-	/// The drain timeout is fail-closed while a commit is still landing: stop
-	/// the TiKV server mid-commit so the commit cannot settle, and the drain
-	/// must time out with the barrier still armed rather than answer early.
-	/// The store resumes when the server does, and `UNQUIESCE` then releases
-	/// writes. A drain that answered while a write could still land would be
-	/// the backup-corrupting lie this test exists to catch.
-	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-	async fn quiesce_timeout_fail_closed_with_slow_commit() {
-		reset_store().await;
-		let ds = Datastore::builder()
-			.without_maintenance_tasks()
-			.with_id(Uuid::new_v4())
-			.build_with_path(ENDPOINT)
-			.await
-			.unwrap();
-		setup(&ds).await;
-		let pids = tikv_pids();
-		assert!(!pids.is_empty(), "no tikv-server process found to stop");
-
-		// Writers hammering the store keep a commit in flight at every instant,
-		// so one is counted as landing when the drain begins.
+	/// The drain timeout is fail-closed while a commit is still landing: a
+	/// commit counted as under way that never settles is exactly what a storage
+	/// engine too slow to land it looks like to the datastore — the injection
+	/// below holds one — so the drain must time out with the barrier still
+	/// armed rather than answer early. A drain that answered while a write
+	/// could still land would be the backup-corrupting lie this test exists
+	/// to catch.
+	async fn timeout_fail_closed_contract(ds: Arc<Datastore>) {
+		// Writers hammering keep the store hot, as the drain must not be fooled
+		// by an idle moment either.
 		let stop = Arc::new(AtomicBool::new(false));
 		let mut writers = Vec::new();
 		for _ in 0..8 {
@@ -274,53 +268,18 @@ mod tikv {
 		}
 		tokio::time::sleep(Duration::from_millis(200)).await;
 
-		// Issue the quiescence, then stop the store underneath it: the node
-		// membership read has answered by then, the drain has begun, and the
-		// commits it waits for cannot settle. The drain must time out
-		// fail-closed rather than answer while a write can still land. Rarely
-		// no commit is in flight at the arming instant and the drain answers
-		// before the store stops; that attempt certifies nothing, so the
-		// scenario retries.
-		let mut certified = false;
-		for _attempt in 0..5 {
-			let quiesce = {
-				let ds = Arc::clone(&ds);
-				tokio::spawn(async move {
-					run(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 2s LEASE 60s", &Session::owner())
-						.await
-				})
-			};
-			tokio::time::sleep(Duration::from_millis(100)).await;
-			for pid in &pids {
-				std::process::Command::new("kill").args(["-STOP", pid]).status().unwrap();
-			}
-			let outcome = tokio::time::timeout(Duration::from_secs(20), quiesce).await;
-			for pid in &pids {
-				std::process::Command::new("kill").args(["-CONT", pid]).status().unwrap();
-			}
-			let outcome = outcome
-				.unwrap_or_else(|_| panic!("the quiescence outlived its own timeout by 18s"))
-				.unwrap();
-			match outcome {
-				Ok(()) => {
-					// The drain answered before the store stopped: nothing was
-					// in flight to strand. Release and try again.
-					run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
-					continue;
-				}
-				Err(error) => {
-					assert!(
-						error.contains("did not settle") && error.contains("fail-closed"),
-						"the timeout must say the drain failed closed: {error}"
-					);
-					certified = true;
-					break;
-				}
-			}
-		}
-		assert!(certified, "five attempts never stranded a commit in the drain");
+		// A commit that never settles: what the drain sees when the storage
+		// engine strands a commit it has already admitted.
+		let (epoch, shard) = ds.live_writes_for_test().hold_commit_for_test();
+		let outcome =
+			run(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 1s LEASE 60s", &Session::owner()).await;
+		let error = outcome.expect_err("the drain answered while a commit was still landing");
+		assert!(
+			error.contains("did not settle") && error.contains("fail-closed"),
+			"the timeout must say the drain failed closed: {error}"
+		);
 
-		// Armed still: a write is refused even though the store answers again.
+		// Armed still: a write is refused even though the store answers.
 		stop.store(true, Ordering::Relaxed);
 		for writer in writers {
 			writer.await.unwrap();
@@ -329,26 +288,13 @@ mod tikv {
 			run(&ds, "CREATE t SET n = 1", &db_session()).await.is_err(),
 			"a write flowed after the fail-closed timeout"
 		);
+
+		// Once the stranded commit lands and the quiescence is released, writes
+		// flow again.
+		ds.live_writes_for_test().release_commit_for_test(epoch, shard);
 		run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
 		run(&ds, "CREATE t SET n = 1", &db_session()).await.unwrap();
 	}
 
-	/// The pids of the disposable cluster's servers, by scanning /proc for
-	/// the process name — the harness owns no handle to them.
-	fn tikv_pids() -> Vec<String> {
-		let mut pids = Vec::new();
-		for entry in std::fs::read_dir("/proc").unwrap() {
-			let entry = entry.unwrap();
-			let name = entry.file_name().to_string_lossy().to_string();
-			if !name.chars().all(|c| c.is_ascii_digit()) {
-				continue;
-			}
-			if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
-				if comm.trim() == "tikv-server" {
-					pids.push(name);
-				}
-			}
-		}
-		pids
-	}
+
 }
