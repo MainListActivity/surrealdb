@@ -2433,7 +2433,7 @@ efb4ebb390844ef1 language-tests/tests/language/statements/alter/alter_param.surq
 95dfeb65cb2e0e14 language-tests/tests/language/statements/alter/alter_system_parsing_error.surql
 40db74b12cb874bd language-tests/tests/language/statements/alter/alter_system_query_timeout.surql
 a1b409d154f644b4 language-tests/tests/language/statements/alter/alter_system_quiesce_validation.surql
-973d83bf93b3f11a language-tests/tests/language/statements/alter/alter_system_quiesce_writes.surql
+1f08b58504baf03a language-tests/tests/language/statements/alter/alter_system_quiesce_writes.surql
 d18559c11b1b3535 language-tests/tests/language/statements/alter/alter_table.surql
 a069fef923648421 language-tests/tests/language/statements/alter/alter_table_if_exists.surql
 fc9a067d6daa823e language-tests/tests/language/statements/alter/alter_user.surql

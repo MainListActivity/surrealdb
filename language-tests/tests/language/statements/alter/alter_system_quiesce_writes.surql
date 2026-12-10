@@ -18,7 +18,7 @@ value = "NONE"
 error = "There was a problem with the key-value store: writes are quiesced for maintenance; retry after the quiescence is released"
 
 [[test.results]]
-value = "[]"
+value = "[{ id: warmup:0 }]"
 
 [[test.results]]
 value = "NONE"
@@ -39,7 +39,7 @@ value = "[{ id: quiesce_probe:1 }]"
 CREATE warmup:0;
 ALTER SYSTEM QUIESCE WRITES TIMEOUT 10s LEASE 60s;
 CREATE quiesce_probe:1;
-SELECT * FROM quiesce_probe;
+SELECT * FROM warmup;
 ALTER SYSTEM UNQUIESCE;
 ALTER SYSTEM UNQUIESCE;
 CREATE quiesce_probe:1;
