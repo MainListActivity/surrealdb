@@ -46,6 +46,18 @@ async fn run(ds: &Datastore, sql: &str, session: &Session) -> Result<(), String>
 	}
 }
 
+/// Run one statement and answer its value as an integer token: the quiescence
+/// activation's epoch. The token certifies one uninterrupted barrier — every
+/// activation advances the epoch, so no two activations answer the same one.
+async fn run_token(ds: &Datastore, sql: &str, session: &Session) -> i64 {
+	let mut responses = ds.execute(sql, session, None).await.unwrap();
+	let value = responses.remove(0).result.unwrap();
+	match value {
+		surrealdb_types::Value::Number(n) => n.to_int().unwrap(),
+		other => panic!("a quiescence must answer its token, got {other:?}"),
+	}
+}
+
 async fn row_count(ds: &Datastore) -> i64 {
 	let mut responses =
 		ds.execute("SELECT count() FROM t GROUP ALL", &db_session(), None).await.unwrap();
@@ -93,9 +105,17 @@ async fn quiesce_contract(ds: Arc<Datastore>) {
 
 	// Let the pressure reach the store, then quiesce.
 	tokio::time::sleep(Duration::from_millis(200)).await;
-	run(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 30s LEASE 120s", &Session::owner())
-		.await
-		.unwrap_or_else(|error| panic!("the drain did not answer: {error}"));
+	let token =
+		run_token(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 30s LEASE 120s", &Session::owner())
+			.await;
+
+	// The token certifies continuity: re-issuing while the same activation is
+	// armed is a no-op answering the same token — a backup that reads the same
+	// token at its start and its end held one uninterrupted barrier.
+	let again =
+		run_token(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 30s LEASE 120s", &Session::owner())
+			.await;
+	assert_eq!(token, again, "re-issuing an armed quiescence must answer the same token");
 
 	// The drain has answered: no commit may land while the quiescence holds.
 	// A late commit would be one a write admitted before the barrier still
@@ -134,6 +154,15 @@ async fn quiesce_contract(ds: Arc<Datastore>) {
 		refused.load(Ordering::Relaxed) > 0,
 		"no write was ever refused, so the pressure never tested the barrier"
 	);
+
+	// A re-activation is a new barrier: its token must differ from the one the
+	// released activation answered, or a continuity check could not tell one
+	// uninterrupted barrier from two.
+	let second =
+		run_token(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 30s LEASE 120s", &Session::owner())
+			.await;
+	assert_ne!(token, second, "a re-activation must answer a new token");
+	run(&ds, "ALTER SYSTEM UNQUIESCE", &Session::owner()).await.unwrap();
 
 	stop.store(true, Ordering::Relaxed);
 	for writer in writers {

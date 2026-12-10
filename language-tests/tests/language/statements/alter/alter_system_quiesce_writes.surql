@@ -12,10 +12,13 @@ reason = "ALTER SYSTEM QUIESCE WRITES refuses write commits while armed, reads s
 value = "[{ id: warmup:0 }]"
 
 [[test.results]]
-value = "NONE"
+error = false
 
+# The refusal's text differs by transport — in-process the bare storage error,
+# remote the key-value-store wrapper — so presence is pinned here and the text
+# contract is pinned by the quiesce_writes integration test on both backends.
 [[test.results]]
-error = "There was a problem with the key-value store: writes are quiesced for maintenance; retry after the quiescence is released"
+error = true
 
 [[test.results]]
 value = "[{ id: warmup:0 }]"
@@ -35,7 +38,9 @@ value = "[{ id: quiesce_probe:1 }]"
 */
 // The database is written once before the barrier: the test covers the refusal
 // of write commits, not the first write in a database, whose quota bootstrap
-// does not answer inside the lease.
+// does not answer inside the lease. The activation answers its token — the
+// epoch its drain waited through — which certifies one uninterrupted barrier
+// to a reader that finds it unchanged; it is nondeterministic here.
 CREATE warmup:0;
 ALTER SYSTEM QUIESCE WRITES TIMEOUT 10s LEASE 60s;
 CREATE quiesce_probe:1;

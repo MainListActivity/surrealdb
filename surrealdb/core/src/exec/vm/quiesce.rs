@@ -2,7 +2,7 @@
 //! and `ALTER SYSTEM UNQUIESCE`.
 //!
 //! A quiescence is the datastore's write barrier raised as an operator primitive:
-//! once armed, every write commit is refused with a retryable conflict until the
+//! once armed, every write commit is refused with a non-retryable error until the
 //! lease lapses or `UNQUIESCE` releases it, and the statement answers only once
 //! no write transaction that opened before it began can still land a commit —
 //! including a commit abandoned mid-flight, which the datastore keeps counting
@@ -40,6 +40,13 @@ const NODE_CHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 /// refused — and the error says so, because a backup must not run on a store
 /// writes may still reach, and the operator regains writes either by
 /// `UNQUIESCE` or by the lease lapsing.
+///
+/// The statement answers the activation's token: the epoch it began the drain
+/// through. Every activation advances the epoch, so no two share a token, and
+/// re-issuing the statement while one is armed is a no-op answering the same
+/// token — a reader that finds the same token at the start and the end of the
+/// maintenance the quiescence covers has found one uninterrupted barrier; a
+/// release, a lapsed lease or a re-activation all change it.
 pub(crate) async fn quiesce(
 	ctx: &ExecutionContext,
 	timeout: Option<std::time::Duration>,
@@ -97,7 +104,14 @@ pub(crate) async fn quiesce(
 	}
 
 	let live = factory.live_writes();
-	let since = live.activate_quiesce(lease);
+	// Re-issuing while one is armed does not arm a second one: it waits through
+	// the armed activation's own drain and answers its token — re-arming would
+	// replace the token a reader of continuity holds, and skipping the drain
+	// would answer before the writes older than the barrier have settled.
+	let since = match live.quiesce_token() {
+		Some(token) => token,
+		None => live.activate_quiesce(lease),
+	};
 	let began = web_time::Instant::now();
 	loop {
 		// A commit counted itself as under way before it read the armed
@@ -105,7 +119,7 @@ pub(crate) async fn quiesce(
 		// two sees the other, so `commits_settled` passing means no write of
 		// before the quiescence can still land, and every later one is refused.
 		if live.commits_settled(since) {
-			return Ok(Value::None);
+			return Ok(Value::from(since as i64));
 		}
 		if began.elapsed() >= timeout {
 			bail!(

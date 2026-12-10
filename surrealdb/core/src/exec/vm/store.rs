@@ -1610,8 +1610,11 @@ async fn step_inner(
 		StoreInstr::QuiesceWrites {
 			timeout,
 			lease,
+			dst,
 		} => {
-			super::quiesce::quiesce(ctx, *timeout, *lease).await.map_err(ControlFlow::Err)?;
+			let token =
+				super::quiesce::quiesce(ctx, *timeout, *lease).await.map_err(ControlFlow::Err)?;
+			write(regs, *dst, token);
 		}
 		StoreInstr::UnquiesceWrites => {
 			super::quiesce::unquiesce(ctx).await.map_err(ControlFlow::Err)?;

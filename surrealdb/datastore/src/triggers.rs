@@ -959,7 +959,6 @@ impl WriteFence {
 /// fences every table ([`Self::fence_through`]). A commit counts itself as under way before it
 /// reads the fence, and a wait reads the commits under way after it sets the fence, so no commit a
 /// fence should refuse lands after the wait ends.
-#[derive(Default)]
 pub struct LiveWrites {
 	epoch: AtomicU64,
 	/// Open write transactions, and commits under way, by the epoch they opened in, in shards a
@@ -1001,6 +1000,32 @@ pub struct LiveWrites {
 	/// admission reads the clock. A deadline in the past is no quiescence, so a crashed
 	/// operator never leaves the store refusing writes past the lease it asked for.
 	quiesce_deadline_ms: AtomicU64,
+	/// The epoch [`Self::activate_quiesce`] answered for the quiescence currently
+	/// armed: its token. Every activation advances the epoch, so two activations
+	/// never share a token, and a read that finds the same token twice has found
+	/// one uninterrupted quiescence. `u64::MAX` while none is armed — a valid
+	/// epoch is small enough never to reach it.
+	quiesce_since: AtomicU64,
+}
+
+impl Default for LiveWrites {
+	fn default() -> Self {
+		Self {
+			epoch: AtomicU64::default(),
+			epochs: Default::default(),
+			fence: AtomicU64::default(),
+			table_fences: parking_lot::Mutex::new(HashMap::new()),
+			has_table_fences: AtomicBool::default(),
+			waits: parking_lot::Mutex::new(Waits::default()),
+			own_barriers: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+			raises: tokio::sync::Mutex::new(()),
+			holds: Mutex::new(Vec::new()),
+			has_holds: AtomicBool::default(),
+			hold_wait_ms: AtomicU64::default(),
+			quiesce_deadline_ms: AtomicU64::default(),
+			quiesce_since: AtomicU64::new(u64::MAX),
+		}
+	}
 }
 
 /// A table a fence refuses the writes of.
@@ -1548,12 +1573,29 @@ impl LiveWrites {
 			web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
 		let deadline = now.as_millis() as u64 + lease.as_millis() as u64;
 		self.quiesce_deadline_ms.store(deadline, Ordering::SeqCst);
+		self.quiesce_since.store(since, Ordering::SeqCst);
 		since
 	}
 
 	/// End a write quiescence now. Idempotent: with none running this is a no-op.
 	pub fn release_quiesce(&self) {
 		self.quiesce_deadline_ms.store(0, Ordering::SeqCst);
+		self.quiesce_since.store(u64::MAX, Ordering::SeqCst);
+	}
+
+	/// The token of the quiescence currently armed, if one's lease has not
+	/// expired. A lapsed lease is no quiescence — the deadline check is the same
+	/// lazy one commit admission applies, so this never reports a barrier a
+	/// commit would not still be refused by.
+	pub fn quiesce_token(&self) -> Option<u64> {
+		if !self.quiesce_active() {
+			return None;
+		}
+		let since = self.quiesce_since.load(Ordering::SeqCst);
+		if since == u64::MAX {
+			return None;
+		}
+		Some(since)
 	}
 
 	/// Whether write commits are currently refused by a write quiescence whose lease

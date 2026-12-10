@@ -1689,10 +1689,14 @@ pub(crate) enum StoreInstr {
 	/// [`StoreInstr::UnquiesceWrites`] releases it, then answers once none of
 	/// before the quiescence can still land. Fail-closed on timeout. The
 	/// operands are literals — a quiescence the statement's own evaluation
-	/// could delay is one that does not hold when the drain reports.
+	/// could delay is one that does not hold when the drain reports. `dst`
+	/// receives the activation's token: the epoch the drain waited through,
+	/// which certifies one uninterrupted barrier to a reader that finds it
+	/// unchanged.
 	QuiesceWrites {
 		timeout: Option<std::time::Duration>,
 		lease: Option<std::time::Duration>,
+		dst: Reg,
 	},
 	/// Release the write quiescence now; a no-op with none armed.
 	UnquiesceWrites,

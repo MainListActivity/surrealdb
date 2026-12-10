@@ -3975,12 +3975,17 @@ impl Ddl<'_, '_> {
 		if compact {
 			self.store(StoreInstr::CompactAll);
 		}
-		if let Some((timeout, lease)) = quiesce_writes {
+		let quiesce_token = if let Some((timeout, lease)) = quiesce_writes {
+			let dst = self.reg()?;
 			self.store(StoreInstr::QuiesceWrites {
 				timeout,
 				lease,
+				dst,
 			});
-		}
+			Some(dst)
+		} else {
+			None
+		};
 		if unquiesce {
 			self.store(StoreInstr::UnquiesceWrites);
 		}
@@ -4005,6 +4010,13 @@ impl Ddl<'_, '_> {
 			self.store(StoreInstr::SetDefaultCompatibility {
 				level,
 			});
+		}
+		if let Some(token) = quiesce_token {
+			self.emit(Instr::Emit {
+				src: token,
+			});
+			self.emit(Instr::EndRow);
+			return Ok(());
 		}
 		self.answer_none()
 	}
