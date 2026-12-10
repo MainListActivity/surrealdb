@@ -771,6 +771,11 @@ fn ddl_footprint(statement: &LogicalDdlStatement, out: &mut Footprint) {
 				out.read(entry.clone());
 				out.write(entry);
 			}
+			AlterStatement::System(system) if system.quiesce_only() => {
+				// A quiescence arms or releases the write barrier, which is the
+				// datastore's in-memory state: nothing is read and nothing is
+				// written, in the catalog or in the data.
+			}
 			AlterStatement::System(_)
 			| AlterStatement::Namespace(_)
 			| AlterStatement::Database(_) => out.absorb(Footprint::unknown()),
