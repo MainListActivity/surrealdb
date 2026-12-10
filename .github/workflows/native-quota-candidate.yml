@@ -260,6 +260,18 @@ jobs:
             "${MODULE}::quota_" \
             -- --test-threads=1
 
+      - name: Run write quiescence contracts
+        env:
+          FEATURE: ${{ matrix.feature }}
+          SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE: ${{ matrix.backend == 'tikv' && '1' || '' }}
+          SURREAL_TIKV_TEST_ENDPOINT: ${{ matrix.backend == 'tikv' && '127.0.0.1:2379' || '' }}
+        run: >-
+          cargo test -p surrealdb-core
+          --no-default-features
+          --features "$FEATURE,test-hooks"
+          --test quiesce_writes
+          -- --test-threads=1
+
       - name: Run RocksDB crash/restart certification
         if: matrix.backend == 'rocksdb'
         run: >-
