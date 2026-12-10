@@ -1698,9 +1698,7 @@ impl LiveWrites {
 	/// The raw epoch the armed quiescence's drain waits through — the count
 	/// epoch the token's low bits embed.
 	pub fn quiesce_epoch(&self) -> Option<u64> {
-		if self.quiesce_token().is_none() {
-			return None;
-		}
+		self.quiesce_token()?;
 		let epoch = self.quiesce_epoch.load(Ordering::SeqCst);
 		(epoch != u64::MAX).then_some(epoch)
 	}
