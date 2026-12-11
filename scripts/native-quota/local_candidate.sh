@@ -119,6 +119,9 @@ if [ ! -f "$WORKDIR/checkout.done" ]; then
   rm -rf "$SRC"
   mkdir -p "$SRC"
   ( cd "$REPO_ROOT" && git archive "$GIT_SHA" ) | tar -x -C "$SRC"
+  # cargo-make 部分任务按 ./target 相对路径取二进制；CARGO_TARGET_DIR 重定向后
+  # 该路径必须仍能解析到共享缓存，否则 ci-lang-test 编译完找不到自己的 runner。
+  ln -sfn "$CARGO_TARGET_DIR" "$SRC/target"
   echo "$GIT_SHA" > "$WORKDIR/checkout.done"
 else
   [ "$(cat "$WORKDIR/checkout.done")" = "$GIT_SHA" ] || die "workdir 属于其他 sha，请换 --workdir"
