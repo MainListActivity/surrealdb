@@ -401,6 +401,11 @@ if [ ! -f "$WORKDIR/smoke.done" ]; then
     cid="$(podman run -d --platform "$platform" --network host \
       "$IMG_REF" start --bind 127.0.0.1:8000 --log info --user root --pass root tikv://127.0.0.1:2379)" \
       || die "$platform 容器启动失败"
+    # 绑定失败即退的容器不能靠 curl 一个仍能应答的端口判断：就绪与能力
+    # 断言针对的是本次启动的这个容器，不是任何凑巧监听 8000 的进程。
+    sleep 2
+    state="$(podman inspect "$cid" --format '{{.State.Status}}' 2>/dev/null || echo gone)"
+    [ "$state" = running ] || { podman logs "$cid" 2>&1 | tail -5 >&2; podman rm -f "$cid" >/dev/null 2>&1 || true; die "$platform 容器未存活（$state）"; }
     ready=false
     for i in $(seq 1 180); do
       if curl -fsS --max-time 5 'http://127.0.0.1:8000/ready?require=native-quota-v1' >/dev/null 2>&1; then ready=true; break; fi
