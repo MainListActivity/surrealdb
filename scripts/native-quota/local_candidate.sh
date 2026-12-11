@@ -50,7 +50,7 @@ if [ -n "$EXT_ARM64_BIN" ]; then
   file "$EXT_ARM64_BIN" | grep -qi aarch64 || { echo "外部二进制非 aarch64: $(file -b "$EXT_ARM64_BIN" | head -c 80)" >&2; exit 1; }
 fi
 
-REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+REPO_ROOT="${LC_REPO_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 WORKDIR="${WORKDIR:-$REPO_ROOT/target/local-candidate/$GIT_SHA}"
 SRC="$WORKDIR/src"
 ARTIFACTS="$WORKDIR/artifacts"
@@ -142,9 +142,8 @@ elif [ "$SKIP_TESTS" = "0" ]; then
   run_qa manifest-tests python3 -m unittest scripts/native-quota/test_release_manifest.py scripts/native-quota/test_rocksdb_performance_gate.py
   run_qa compat-jq sh -c '
     jq -e "
-      .schema == \"native-quota-v1\"
-      and .production == true
-      and (.supported_backends | index(\"tikv\"))
+      any(.backends[]; .name == \"tikv\" and .production
+        and .hard_quota_certified and .persistent_restart_certified)
     " compatibility/native-quota-v1.json >/dev/null'
   run_qa quiesce-mem cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test quiesce_writes
   run_qa egraph-dual cargo test --locked -p surrealdb-core --lib --features kv-mem forced_on_answers_equal
@@ -470,12 +469,28 @@ if [ ! -f "$WORKDIR/trivy.done" ]; then
     curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /tmp/trivy-bin 2>/dev/null || true
     export PATH="/tmp/trivy-bin:$PATH"
   fi
-  trivy image --input "$OCI_TAR" --format json --severity HIGH,CRITICAL --ignore-unfixed \
-    --output "$ARTIFACTS/native-quota-image.vulnerabilities.json" >"$QA/trivy.log" 2>&1 \
-    || die "trivy 扫描执行失败"
-  count="$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length' "$ARTIFACTS/native-quota-image.vulnerabilities.json")"
-  [ "$count" -eq 0 ] || die "$count 个 fixed HIGH/CRITICAL 漏洞"
-  trivy image --input "$OCI_TAR" --format spdx-json --output "$ARTIFACTS/native-quota-image.spdx.json" >>"$QA/trivy.log" 2>&1 \
+  # trivy 不支持多架构 oci-layout 直读（实证 rc=1）：skopeo 逐架构转 docker-archive 再扫，
+  # 两架构合并计数——amd64/arm64 任一 HIGH/CRITICAL 都触发门禁
+  : > "$QA/trivy.log"
+  total_count=0
+  merged='{"Results":[]}'
+  for arch in amd64 arm64; do
+    dtar="$WORKDIR/image-$arch.docker.tar"
+    skopeo copy --override-arch "$arch" "oci-archive:$OCI_TAR" "docker-archive:$dtar" >>"$QA/trivy.log" 2>&1 \
+      || die "skopeo $arch 转换失败"
+    trivy image --input "$dtar" --format json --severity HIGH,CRITICAL --ignore-unfixed \
+      --output "$WORKDIR/trivy-$arch.json" >>"$QA/trivy.log" 2>&1 \
+      || die "trivy $arch 扫描执行失败"
+    c="$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length' "$WORKDIR/trivy-$arch.json")"
+    echo "$arch: $c fixed HIGH/CRITICAL" >> "$QA/trivy.log"
+    total_count=$((total_count + c))
+    merged="$(jq -s '.[0].Results += .[1].Results | .[0]' <(echo "$merged") "$WORKDIR/trivy-$arch.json")"
+  done
+  echo "$merged" | jq '.Results |= map(select(.Vulnerabilities != null))' > "$ARTIFACTS/native-quota-image.vulnerabilities.json"
+  [ "$total_count" -eq 0 ] || die "$total_count 个 fixed HIGH/CRITICAL 漏洞（双架构合计）"
+  # sbom 以 arm64（生产架构）为准，amd64 差异仅在二进制本体
+  skopeo copy --override-arch arm64 "oci-archive:$OCI_TAR" "docker-archive:$WORKDIR/image-arm64-sbom.docker.tar" >>"$QA/trivy.log" 2>&1 || true
+  trivy image --input "$WORKDIR/image-arm64-sbom.docker.tar" --format spdx-json --output "$ARTIFACTS/native-quota-image.spdx.json" >>"$QA/trivy.log" 2>&1 \
     || die "sbom 生成失败"
   touch "$WORKDIR/trivy.done"
 else
@@ -524,8 +539,14 @@ cat > "$ARTIFACTS/EVIDENCE-LEVELS.md" <<EOF
 - 供应链断言强度低于 Actions 时代；依赖 dbe 独立复验收口
 EOF
 
-# SHA256SUMS
-( cd "$ARTIFACTS" && sha256sum native-quota-image.oci.tar surreal-native-quota.linux-*.tgz native-quota-release-candidate.json 2>/dev/null ) \
+# 裸二进制入资产（生产回执闸②与 surreal_ck quality-gate 都直接需要可执行文件哈希）
+for platform in amd64 arm64; do
+  if [ -f "$ARTIFACTS/surreal-native-quota.linux-$platform/surreal" ]; then
+    cp "$ARTIFACTS/surreal-native-quota.linux-$platform/surreal" "$ARTIFACTS/surreal-native-quota.linux-$platform.bin"
+  fi
+done
+# SHA256SUMS：归档、裸二进制、receipt 全记录
+( cd "$ARTIFACTS" && sha256sum native-quota-image.oci.tar surreal-native-quota.linux-*.tgz surreal-native-quota.linux-*.bin native-quota-release-candidate.json 2>/dev/null ) \
   | sed 's| \*/|  |' > "$ARTIFACTS/SHA256SUMS" || true
 
 # QA 日志打包
@@ -563,6 +584,8 @@ if [ "$SKIP_UPLOAD" = "0" ]; then
       perf-provisioning.json \
       surreal-native-quota.linux-amd64.tgz \
       surreal-native-quota.linux-arm64.tgz \
+      surreal-native-quota.linux-amd64.bin \
+      surreal-native-quota.linux-arm64.bin \
       surreal-native-quota.linux-amd64.txt \
       surreal-native-quota.linux-arm64.txt ) || die "release 上传失败"
   log "阶段 9: 草稿 release 已建：https://github.com/MainListActivity/surrealdb/releases/tag/$RELEASE_TAG"
