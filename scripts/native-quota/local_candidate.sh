@@ -58,6 +58,9 @@ QA="$WORKDIR/qa"
 mkdir -p "$SRC" "$ARTIFACTS" "$QA"
 # 编译产物跨 sha 共享：QA/编译的增量缓存不因脚本修订失效；内容寻址由 cargo 自身保证。
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target/lc-shared}"
+# 一次性流水线用不到 crate 内增量格架：两次运行之间 cargo 的 crate 级产物缓存
+# 已经足够，增量格架在本机占 14G+ 磁盘且每次都重积，关掉只损失跨进程的重编译速度。
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 mkdir -p "$CARGO_TARGET_DIR"
 
 RELEASE_TAG="candidate-$GIT_SHA"
