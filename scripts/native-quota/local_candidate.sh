@@ -154,7 +154,11 @@ elif [ "$SKIP_TESTS" = "0" ]; then
     rc=0
     ( cd "$SRC" && env SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379         cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,kv-mem,test-hooks --test quiesce_writes     ) >"$QA/quiesce-tikv.log" 2>&1 || rc=$?
     echo "$rc" > "$QA/quiesce-tikv.rc"
-    [ "$rc" = 0 ] || { tail -20 "$QA/quiesce-tikv.log" >&2; die "quiesce-tikv 失败"; }
+    if [ "$rc" != 0 ]; then
+      tail -20 "$QA/quiesce-tikv.log" >&2
+      tikv_stop >>"$QA/tikv-cluster.log" 2>&1 || true
+      die "quiesce-tikv 失败"
+    fi
     rc=0
     ( cd "$SRC" && env SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379         cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,test-hooks --test native_quota_backends tikv::quota_ -- --test-threads=1     ) >"$QA/tikv-contracts.log" 2>&1 || rc=$?
     echo "$rc" > "$QA/tikv-contracts.rc"
