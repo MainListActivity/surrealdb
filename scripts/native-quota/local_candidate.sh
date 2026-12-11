@@ -307,6 +307,36 @@ else
   log "阶段 5: 镜像复用"
 fi
 
+# ---------- 阶段 5b: OCI 布局自验（dot 切换闸①） ----------
+# 核验本次产出归档自身：oci-layout 格式（非 docker-save）、每个 blob 的 sha256
+# 与文件名一致、index 引用的 manifest 链完整。格式混淆或内容损坏在此即停。
+log "阶段 5b: OCI 布局自验"
+python3 - "$OCI_TAR" "$WORKDIR/oci-extract" <<'PYOCI' || die "OCI 布局自验失败"
+import hashlib, json, os, sys, tarfile, tempfile
+tar_path, ex = sys.argv[1], sys.argv[2]
+os.makedirs(ex, exist_ok=True)
+with tarfile.open(tar_path) as tf:
+    names = tf.getnames()
+    assert 'oci-layout' in names, '缺 oci-layout 标记——不是 OCI 布局（docker-save?）'
+    assert 'index.json' in names, '缺 index.json'
+    assert not any(n.endswith('.json') and '/' not in n and n != 'index.json' for n in names if not n.startswith('blobs/')),         '顶层出现 docker-save 风格 manifest.json——格式混淆'
+    tf.extractall(ex)
+bad = []
+blobdir = os.path.join(ex, 'blobs', 'sha256')
+count = 0
+for fn in os.listdir(blobdir):
+    count += 1
+    h = hashlib.sha256(open(os.path.join(blobdir, fn), 'rb').read()).hexdigest()
+    if h != fn:
+        bad.append(fn)
+assert not bad, f'blob 内容寻址损坏: {bad[:3]}'
+idx = json.load(open(os.path.join(ex, 'index.json')))
+for m in idx['manifests']:
+    blob = m['digest'].split(':', 1)[1]
+    assert os.path.exists(os.path.join(blobdir, blob)), f'index 引用缺失 blob {blob[:16]}'
+print(f'oci-layout OK: {count} blobs 内容寻址全对, index 链完整')
+PYOCI
+
 # manifest/index 摘要提取
 mkdir -p "$WORKDIR/oci-extract"
 rm -rf "$WORKDIR/oci-extract/*" 2>/dev/null || true
