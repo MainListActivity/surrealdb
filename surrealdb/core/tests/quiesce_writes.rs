@@ -349,6 +349,11 @@ async fn generation_in_token_contract(ds: Arc<Datastore>) {
 	);
 	assert_ne!(first, second, "two activations must never share a token");
 
+	// The restart probe deliberately uses a memory-backed instance whatever the
+	// contract's backend: it only needs a distinct process generation, and an
+	// isolated engine cannot interfere with the backend under test. Running
+	// these contracts therefore requires the kv-mem feature alongside the
+	// backend feature.
 	let restarted = Datastore::builder()
 		.without_maintenance_tasks()
 		.with_id(Uuid::new_v4())

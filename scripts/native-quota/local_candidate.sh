@@ -16,16 +16,39 @@ GIT_SHA=""
 SKIP_TESTS=0
 SKIP_UPLOAD=0
 WORKDIR=""
+STAGE="all"
+EXT_ARM64_BIN=""
+EXT_ARM64_SHA=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --skip-tests) SKIP_TESTS=1 ;;
     --skip-upload) SKIP_UPLOAD=1 ;;
     --workdir) WORKDIR="$2"; shift ;;
+    --stage) STAGE="$2"; shift ;;
+    --external-arm64-binary) EXT_ARM64_BIN="$2"; shift ;;
+    --external-arm64-sha256) EXT_ARM64_SHA="$2"; shift ;;
     *) if [ -z "$GIT_SHA" ]; then GIT_SHA="$1"; else echo "unknown arg: $1" >&2; exit 2; fi ;;
   esac
   shift
 done
-[ -n "$GIT_SHA" ] || { echo "usage: $0 <git-sha> [--skip-tests] [--skip-upload] [--workdir DIR]" >&2; exit 2; }
+[ -n "$GIT_SHA" ] || { echo "usage: $0 <git-sha> [--skip-tests] [--skip-upload] [--workdir DIR] [--stage all|build|package] [--external-arm64-binary PATH --external-arm64-sha256 HEX]" >&2; exit 2; }
+case "$STAGE" in
+  all|build|package) ;;
+  *) echo "--stage 必须是 all|build|package" >&2; exit 2 ;;
+esac
+# 两段分离契约：build = 预检/检出/QA/编译/arm64测试二进制；package = 打包/镜像/冒烟/perf/trivy/receipt/上传。
+# package 段依赖 build 段在同一 workdir 留下的 done 标记；外部 arm64 二进制在编入前强校验 sha256 与架构。
+run_build_part=0; run_package_part=0
+[ "$STAGE" = all ] && { run_build_part=1; run_package_part=1; }
+[ "$STAGE" = build ] && run_build_part=1
+[ "$STAGE" = package ] && run_package_part=1
+if [ -n "$EXT_ARM64_BIN" ]; then
+  [ -n "$EXT_ARM64_SHA" ] || { echo "--external-arm64-binary 需要配套 --external-arm64-sha256" >&2; exit 2; }
+  [ -f "$EXT_ARM64_BIN" ] || { echo "外部 arm64 二进制不存在: $EXT_ARM64_BIN" >&2; exit 2; }
+  actual="$(sha256sum "$EXT_ARM64_BIN" | cut -d' ' -f1)"
+  [ "$actual" = "$EXT_ARM64_SHA" ] || { echo "外部 arm64 二进制 sha256 不符: $actual" >&2; exit 1; }
+  file "$EXT_ARM64_BIN" | grep -qi aarch64 || { echo "外部二进制非 aarch64: $(file -b "$EXT_ARM64_BIN" | head -c 80)" >&2; exit 1; }
+fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORKDIR="${WORKDIR:-$REPO_ROOT/target/local-candidate/$GIT_SHA}"
@@ -33,6 +56,9 @@ SRC="$WORKDIR/src"
 ARTIFACTS="$WORKDIR/artifacts"
 QA="$WORKDIR/qa"
 mkdir -p "$SRC" "$ARTIFACTS" "$QA"
+# 编译产物跨 sha 共享：QA/编译的增量缓存不因脚本修订失效；内容寻址由 cargo 自身保证。
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target/lc-shared}"
+mkdir -p "$CARGO_TARGET_DIR"
 
 RELEASE_TAG="candidate-$GIT_SHA"
 IMAGE_REPOSITORY="ghcr.io/mainlistactivity/surrealdb-native-quota"
@@ -100,7 +126,9 @@ else
 fi
 
 # ---------- 阶段 2: 质量检测 ----------
-if [ "$SKIP_TESTS" = "0" ]; then
+if [ "$run_build_part" = 0 ]; then
+  log "阶段 2: package-only 跳过"
+elif [ "$SKIP_TESTS" = "0" ]; then
   log "阶段 2: 质量检测（原始日志与退出码在 $QA/）"
   export CARGO_NET_RETRY=10
   command -v cargo-make >/dev/null || cargo install --locked cargo-make >/dev/null 2>&1 || true
@@ -125,7 +153,7 @@ if [ "$SKIP_TESTS" = "0" ]; then
   if [ ! -f "$QA/tikv-contracts.rc" ] || [ "$(cat "$QA/tikv-contracts.rc")" != "0" ]; then
     tikv_start >"$QA/tikv-cluster.log" 2>&1 || die "disposable tikv 启动失败"
     rc=0
-    ( cd "$SRC" && env SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379         cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,test-hooks --test quiesce_writes     ) >"$QA/quiesce-tikv.log" 2>&1 || rc=$?
+    ( cd "$SRC" && env SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379         cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,kv-mem,test-hooks --test quiesce_writes     ) >"$QA/quiesce-tikv.log" 2>&1 || rc=$?
     echo "$rc" > "$QA/quiesce-tikv.rc"
     [ "$rc" = 0 ] || { tail -20 "$QA/quiesce-tikv.log" >&2; die "quiesce-tikv 失败"; }
     rc=0
@@ -148,7 +176,7 @@ fi
 FEATURES="jwks,cjk,storage-rocksdb,storage-tikv"
 build_arch() {
   local target="$1" platform="$2"
-  local out="$SRC/target/$target/release-thin/surreal"
+  local out="$CARGO_TARGET_DIR/$target/release-thin/surreal"
   if [ -f "$WORKDIR/build-$platform.done" ] && [ -x "$out" ]; then
     log "阶段 3: $platform 编译复用"
     return 0
@@ -165,8 +193,22 @@ build_arch() {
   touch "$WORKDIR/build-$platform.done"
   log "阶段 3: $platform 编译完成"
 }
-build_arch x86_64-unknown-linux-gnu amd64
-build_arch aarch64-unknown-linux-gnu arm64
+if [ "$run_build_part" = 1 ]; then
+  build_arch x86_64-unknown-linux-gnu amd64
+  if [ -n "$EXT_ARM64_BIN" ]; then
+    log "阶段 3: arm64 由外部供给（sha256+架构已核验），跳过本地交叉编译"
+    mkdir -p "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release-thin"
+    cp "$EXT_ARM64_BIN" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release-thin/surreal"
+    chmod +x "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release-thin/surreal"
+    touch "$WORKDIR/build-arm64.done"
+    echo "$EXT_ARM64_SHA" > "$WORKDIR/external-arm64.sha256"
+  else
+    build_arch aarch64-unknown-linux-gnu arm64
+  fi
+else
+  log "阶段 3: package-only 跳过（复用 build 段产物）"
+  [ -f "$WORKDIR/build-amd64.done" ] || die "缺 build-amd64.done——先跑 --stage build"
+fi
 
 # ---------- 阶段 4: 打包 CLI 归档 + 发行版兼容冒烟 ----------
 if [ ! -f "$WORKDIR/package.done" ]; then
@@ -174,7 +216,7 @@ if [ ! -f "$WORKDIR/package.done" ]; then
   for pair in x86_64-unknown-linux-gnu:amd64 aarch64-unknown-linux-gnu:arm64; do
     target="${pair%%:*}"; platform="${pair##*:}"
     mkdir -p "$ARTIFACTS/surreal-native-quota.linux-$platform"
-    cp "$SRC/target/$target/release-thin/surreal" "$ARTIFACTS/surreal-native-quota.linux-$platform/surreal"
+    cp "$CARGO_TARGET_DIR/$target/release-thin/surreal" "$ARTIFACTS/surreal-native-quota.linux-$platform/surreal"
     chmod +x "$ARTIFACTS/surreal-native-quota.linux-$platform/surreal"
     ( cd "$ARTIFACTS/surreal-native-quota.linux-$platform" \
       && tar -zcf "../surreal-native-quota.linux-$platform.tgz" surreal \
@@ -196,16 +238,21 @@ else
 fi
 
 # ---------- 阶段 4b: arm64 契约测试二进制（dbe 真机复验用） ----------
-if [ ! -f "$WORKDIR/testbin.done" ]; then
+if [ "$run_build_part" = 0 ]; then
+  log "阶段 4b: package-only 跳过"
+elif [ -n "$EXT_ARM64_BIN" ]; then
+  log "阶段 4b: 外部 arm64 供给——测试二进制证据归外部产出方，本段跳过并如实记录"
+  echo "external-arm64: contract test binaries not built locally" > "$ARTIFACTS/arm64-contract-tests.SKIPPED.txt"
+elif [ ! -f "$WORKDIR/testbin.done" ]; then
   log "阶段 4b: 交叉编译 arm64 契约测试二进制（tikv 契约+写静默）"
   rc=0
-  ( cd "$SRC" && env CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc       cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,test-hooks       --test quiesce_writes --test native_quota_backends       --target aarch64-unknown-linux-gnu --no-run   ) >"$QA/testbin-arm64.log" 2>&1 || rc=$?
+  ( cd "$SRC" && env CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc       cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,kv-mem,test-hooks       --test quiesce_writes --test native_quota_backends       --target aarch64-unknown-linux-gnu --no-run   ) >"$QA/testbin-arm64.log" 2>&1 || rc=$?
   echo "$rc" > "$QA/testbin-arm64.rc"
   [ "$rc" = 0 ] || { tail -20 "$QA/testbin-arm64.log" >&2; die "arm64 测试二进制编译失败"; }
   mkdir -p "$ARTIFACTS/arm64-contract-tests"
   found=0
   for tb in quiesce_writes native_quota_backends; do
-    bin="$(ls -t "$SRC/target/aarch64-unknown-linux-gnu/debug/deps/$tb"-* 2>/dev/null | grep -v '\.d$' | head -1 || true)"
+    bin="$(ls -t "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/debug/deps/$tb"-* 2>/dev/null | grep -v '\.d$' | head -1 || true)"
     if [ -n "$bin" ] && [ -x "$bin" ]; then
       cp "$bin" "$ARTIFACTS/arm64-contract-tests/$tb-aarch64"
       chmod +x "$ARTIFACTS/arm64-contract-tests/$tb-aarch64"
