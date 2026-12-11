@@ -183,6 +183,47 @@ else
   log "阶段 4: 打包复用"
 fi
 
+# ---------- 阶段 4b: arm64 契约测试二进制（dbe 真机复验用） ----------
+if [ ! -f "$WORKDIR/testbin.done" ]; then
+  log "阶段 4b: 交叉编译 arm64 契约测试二进制（tikv 契约+写静默）"
+  rc=0
+  ( cd "$SRC" && env CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc       cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,test-hooks       --test quiesce_writes --test native_quota_backends       --target aarch64-unknown-linux-gnu --no-run   ) >"$QA/testbin-arm64.log" 2>&1 || rc=$?
+  echo "$rc" > "$QA/testbin-arm64.rc"
+  [ "$rc" = 0 ] || { tail -20 "$QA/testbin-arm64.log" >&2; die "arm64 测试二进制编译失败"; }
+  mkdir -p "$ARTIFACTS/arm64-contract-tests"
+  found=0
+  for tb in quiesce_writes native_quota_backends; do
+    bin="$(ls -t "$SRC/target/aarch64-unknown-linux-gnu/debug/deps/$tb"-* 2>/dev/null | grep -v '\.d$' | head -1 || true)"
+    if [ -n "$bin" ] && [ -x "$bin" ]; then
+      cp "$bin" "$ARTIFACTS/arm64-contract-tests/$tb-aarch64"
+      chmod +x "$ARTIFACTS/arm64-contract-tests/$tb-aarch64"
+      found=$((found+1))
+    fi
+  done
+  [ "$found" = 2 ] || die "arm64 测试二进制只找到 $found/2"
+  cat > "$ARTIFACTS/arm64-contract-tests/README.md" <<'EOFREADME'
+# arm64 契约测试二进制（dbe 真机复验用）
+
+在 aarch64 主机上（需 glibc 兼容的 Linux，动态链接）：
+
+```bash
+# 1. 起一个 tikv（版本与生产一致 v8.5.0，pd+store 单节点即可）
+# 2. 运行：
+export SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379
+./quiesce_writes-aarch64
+./native_quota_backends-aarch64 tikv::quota_ --test-threads=1
+```
+
+两项全绿即写静默+tikv 契约在 arm64 真机的语义证据（内存序行为为真机原生）。
+注意：测试是破坏性的（清空 tikv 数据），务必用一次性集群。
+EOFREADME
+  ( cd "$ARTIFACTS" && tar -zcf arm64-contract-tests.tar.gz arm64-contract-tests )
+  touch "$WORKDIR/testbin.done"
+  log "阶段 4b: arm64 测试二进制就绪"
+else
+  log "阶段 4b: 测试二进制复用"
+fi
+
 # ---------- 阶段 5: 组多架构 OCI 归档 ----------
 OCI_TAR="$ARTIFACTS/native-quota-image.oci.tar"
 if [ ! -f "$WORKDIR/image.done" ]; then
@@ -269,6 +310,63 @@ if [ ! -f "$WORKDIR/smoke.done" ]; then
   touch "$WORKDIR/smoke.done"
 else
   log "阶段 6: 冒烟复用"
+fi
+
+# ---------- 阶段 6b: 开通模板耗时最小回归（x86 前后两版对照） ----------
+if [ ! -f "$WORKDIR/perf.done" ]; then
+  log "阶段 6b: 单库开通模板耗时对照（x86，旧版 vs 候选）"
+  CK_REPO="${SURREAL_CK_REPO:-$HOME/repos/surreal-ck}"
+  TEMPLATE_DIR="$CK_REPO/shared/sql/workspace-template"
+  if [ ! -d "$TEMPLATE_DIR" ]; then
+    log "警告：$TEMPLATE_DIR 不存在——perf 对照缺失，如实记录"
+    echo '{"status":"absent","reason":"surreal_ck template dir not found"}' > "$ARTIFACTS/perf-provisioning.json"
+  else
+    NEWBIN="$ARTIFACTS/surreal-native-quota.linux-amd64/surreal"
+    # 旧版二进制：从 surreal_ck .env.example 的生产 pin 镜像提取（GHCR 读权限）
+    OLDBIN="$WORKDIR/surreal-oldprod"
+    if [ ! -x "$OLDBIN" ]; then
+      pin_line="$(grep -E '^# ghcr\.io/mainlistactivity/surrealdb-native-quota@sha256:[0-9a-f]{64}$' "$CK_REPO/.env.example" | head -1 || true)"
+      if [ -n "$pin_line" ]; then
+        oldimg="${pin_line#'# '}"
+        docker pull -q "$oldimg" >/dev/null 2>&1 && {
+          oc="$(docker create "$oldimg" 2>/dev/null)" && docker cp "$oc:/surreal" "$OLDBIN" 2>/dev/null && docker rm "$oc" >/dev/null 2>&1
+        }
+      fi
+    fi
+    chmod +x "$OLDBIN" 2>/dev/null || true
+    if [ ! -x "$OLDBIN" ]; then
+      log "警告：旧版生产二进制不可得——只有候选单侧数据"
+    fi
+    ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh start ) >>"$QA/tikv-cluster.log" 2>&1 || die "perf tikv 启动失败"
+    rc=0
+    python3 "$SRC/scripts/native-quota/provisioning_bench.py" "$NEWBIN" "$TEMPLATE_DIR" "$WORKDIR/perf-new.json" >"$QA/perf-new.log" 2>&1 || rc=$?
+    if [ -x "$OLDBIN" ]; then
+      python3 "$SRC/scripts/native-quota/provisioning_bench.py" "$OLDBIN" "$TEMPLATE_DIR" "$WORKDIR/perf-old.json" >>"$QA/perf-new.log" 2>&1 || rc=$?
+    fi
+    ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh stop ) >>"$QA/tikv-cluster.log" 2>&1 || true
+    echo "$rc" > "$QA/perf-bench.rc"
+    python3 - "$WORKDIR/perf-new.json" "$WORKDIR/perf-old.json" "$ARTIFACTS/perf-provisioning.json" <<'PYPERF'
+import json, sys
+out = {"status": "measured", "note": "x86 对照，非 arm64；信息性记录，非门禁"}
+try:
+    new = json.load(open(sys.argv[1]))
+    out["candidate"] = {"total_seconds": new["total_seconds"], "version": new["binary_version"][:80]}
+except Exception as e:
+    out["candidate"] = {"error": str(e)}
+try:
+    old = json.load(open(sys.argv[2]))
+    out["previous"] = {"total_seconds": old["total_seconds"], "version": old["binary_version"][:80]}
+    if "candidate" in out and "total_seconds" in out.get("candidate", {}):
+        out["ratio_new_over_old"] = round(out["candidate"]["total_seconds"] / max(old["total_seconds"], 0.001), 3)
+except Exception as e:
+    out["previous"] = {"error": str(e)}
+json.dump(out, open(sys.argv[3], "w"), indent=2)
+print("perf:", json.dumps(out.get("ratio_new_over_old", "n/a")))
+PYPERF
+  fi
+  touch "$WORKDIR/perf.done"
+else
+  log "阶段 6b: perf 复用"
 fi
 
 # ---------- 阶段 7: trivy 扫描门禁 ----------
@@ -367,6 +465,8 @@ if [ "$SKIP_UPLOAD" = "0" ]; then
       EVIDENCE-LEVELS.md \
       build-identity.json \
       qa-logs.tar.gz \
+      arm64-contract-tests.tar.gz \
+      perf-provisioning.json \
       surreal-native-quota.linux-amd64.tgz \
       surreal-native-quota.linux-arm64.tgz \
       surreal-native-quota.linux-amd64.txt \
