@@ -122,6 +122,8 @@ if [ ! -f "$WORKDIR/checkout.done" ]; then
   # cargo-make 部分任务按 ./target 相对路径取二进制；CARGO_TARGET_DIR 重定向后
   # 该路径必须仍能解析到共享缓存，否则 ci-lang-test 编译完找不到自己的 runner。
   ln -sfn "$CARGO_TARGET_DIR" "$SRC/target"
+  # language-tests 是独立 workspace，其 ./target 同样要指到共享缓存
+  ln -sfn "$CARGO_TARGET_DIR" "$SRC/language-tests/target"
   echo "$GIT_SHA" > "$WORKDIR/checkout.done"
 else
   [ "$(cat "$WORKDIR/checkout.done")" = "$GIT_SHA" ] || die "workdir 属于其他 sha，请换 --workdir"
