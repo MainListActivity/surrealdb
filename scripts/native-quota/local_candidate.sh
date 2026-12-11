@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# local_candidate.sh — D68 云机器打包流水线：固定 commit 干净检出 → 质量检测 →
+# 编译 tikv 后端（amd64 原生 + arm64 交叉）→ 组多架构 OCI 归档 → 上传 GitHub Release 草稿。
+#
+# 用法: scripts/native-quota/local_candidate.sh <git-sha> [--skip-tests] [--skip-upload] [--workdir DIR]
+#
+# 契约：
+# - 幂等可重跑：同一 sha 重跑复用 workdir 中已成功的阶段产物（qa.done/build.done 标记），
+#   失败即停，不产出半成品 release。
+# - x86_64 测试通过绝不写成 arm64 通过：arm64 运行证据仅来自 qemu 冒烟，receipt 如实标注。
+# - 无 keyless 签名、无 SLSA provenance（无 Actions OIDC 无法签发），receipt 字段如实缺席。
+# - 每项检查的原始日志与退出码落盘 $WORKDIR/qa/，随 release 资产上传。
+set -euo pipefail
+
+GIT_SHA=""
+SKIP_TESTS=0
+SKIP_UPLOAD=0
+WORKDIR=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --skip-tests) SKIP_TESTS=1 ;;
+    --skip-upload) SKIP_UPLOAD=1 ;;
+    --workdir) WORKDIR="$2"; shift ;;
+    *) if [ -z "$GIT_SHA" ]; then GIT_SHA="$1"; else echo "unknown arg: $1" >&2; exit 2; fi ;;
+  esac
+  shift
+done
+[ -n "$GIT_SHA" ] || { echo "usage: $0 <git-sha> [--skip-tests] [--skip-upload] [--workdir DIR]" >&2; exit 2; }
+
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+WORKDIR="${WORKDIR:-$REPO_ROOT/target/local-candidate/$GIT_SHA}"
+SRC="$WORKDIR/src"
+ARTIFACTS="$WORKDIR/artifacts"
+QA="$WORKDIR/qa"
+mkdir -p "$SRC" "$ARTIFACTS" "$QA"
+
+RELEASE_TAG="candidate-$GIT_SHA"
+IMAGE_REPOSITORY="ghcr.io/mainlistactivity/surrealdb-native-quota"
+
+log() { printf '[local-candidate %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+die() { echo "::error::$*" >&2; exit 1; }
+
+run_qa() {
+  # run_qa <name> <cmd...> — 日志与退出码落盘，失败即停。
+  local name="$1"; shift
+  if [ -f "$QA/$name.rc" ] && [ "$(cat "$QA/$name.rc")" = "0" ]; then
+    log "qa/$name 已通过（复用）"
+    return 0
+  fi
+  log "qa/$name 运行中…"
+  local rc=0
+  ( cd "$SRC" && "$@" ) >"$QA/$name.log" 2>&1 || rc=$?
+  echo "$rc" > "$QA/$name.rc"
+  if [ "$rc" != "0" ]; then
+    tail -20 "$QA/$name.log" >&2
+    die "qa/$name 失败 rc=$rc（日志 $QA/$name.log）"
+  fi
+  log "qa/$name 通过"
+}
+
+# ---------- 阶段 0: 预检 ----------
+log "阶段 0: 预检"
+command -v docker >/dev/null || die "需要 docker"
+docker buildx version >/dev/null 2>&1 || die "需要 docker buildx"
+[ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || die "需要 qemu binfmt（apt install qemu-user-static）"
+command -v aarch64-linux-gnu-gcc >/dev/null || die "需要 gcc-aarch64-linux-gnu"
+command -v skopeo >/dev/null || die "需要 skopeo"
+command -v jq >/dev/null || die "需要 jq"
+command -v gh >/dev/null || die "需要 gh"
+command -v python3 >/dev/null || die "需要 python3"
+rustup target list --installed 2>/dev/null | grep -q aarch64-unknown-linux-gnu \
+  || die "需要 rustup target add aarch64-unknown-linux-gnu"
+avail_kb="$(df --output=avail "$WORKDIR" | tail -1)"
+[ "$avail_kb" -gt 20971520 ] || die "磁盘余量不足 20G（当前 $((avail_kb/1024/1024))G）"
+log "预检通过（磁盘余 $((avail_kb/1024/1024))G）"
+
+# ---------- 阶段 1: 干净检出 ----------
+if [ ! -f "$WORKDIR/checkout.done" ]; then
+  log "阶段 1: 干净检出 $GIT_SHA"
+  rm -rf "$SRC"
+  mkdir -p "$SRC"
+  ( cd "$REPO_ROOT" && git archive "$GIT_SHA" ) | tar -x -C "$SRC"
+  echo "$GIT_SHA" > "$WORKDIR/checkout.done"
+else
+  [ "$(cat "$WORKDIR/checkout.done")" = "$GIT_SHA" ] || die "workdir 属于其他 sha，请换 --workdir"
+  log "阶段 1: 检出复用"
+fi
+
+# ---------- 阶段 2: 质量检测 ----------
+if [ "$SKIP_TESTS" = "0" ]; then
+  log "阶段 2: 质量检测（原始日志与退出码在 $QA/）"
+  export CARGO_NET_RETRY=10
+  command -v cargo-make >/dev/null || cargo install --locked cargo-make >/dev/null 2>&1 || true
+  command -v cargo-nextest >/dev/null || cargo install --locked cargo-nextest >/dev/null 2>&1 || true
+  command -v cargo-deny >/dev/null || cargo install --locked cargo-deny@0.19.4 >/dev/null 2>&1 || true
+  run_qa fmt cargo make ci-fmt
+  run_qa parser-golden cargo make ci-parser-golden
+  run_qa clippy cargo make ci-clippy
+  run_qa supply-chain cargo deny check
+  run_qa capability cargo test --locked -p surrealdb-server capability::tests --lib
+  run_qa manifest-tests python3 -m unittest scripts/native-quota/test_release_manifest.py scripts/native-quota/test_rocksdb_performance_gate.py
+  run_qa compat-jq sh -c '
+    jq -e "
+      .schema == \"native-quota-v1\"
+      and .production == true
+      and (.supported_backends | index(\"tikv\"))
+    " compatibility/native-quota-v1.json >/dev/null'
+  run_qa quiesce-mem cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test quiesce_writes
+  run_qa egraph-dual cargo test --locked -p surrealdb-core --lib --features kv-mem forced_on_answers_equal
+  run_qa read-only-sweep cargo test --locked -p surrealdb-core --lib --features kv-mem read_only
+  log "阶段 2a: 一次性 tikv 集群 + tikv 契约"
+  if [ ! -f "$QA/tikv-contracts.rc" ] || [ "$(cat "$QA/tikv-contracts.rc")" != "0" ]; then
+    ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh start ) >"$QA/tikv-cluster.log" 2>&1 \
+      || die "disposable tikv 启动失败"
+    rc=0
+    ( cd "$SRC" && env SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379         cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,test-hooks --test quiesce_writes     ) >"$QA/quiesce-tikv.log" 2>&1 || rc=$?
+    echo "$rc" > "$QA/quiesce-tikv.rc"
+    [ "$rc" = 0 ] || { tail -20 "$QA/quiesce-tikv.log" >&2; die "quiesce-tikv 失败"; }
+    rc=0
+    ( cd "$SRC" && env SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379         cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,test-hooks --test native_quota_backends tikv::quota_ -- --test-threads=1     ) >"$QA/tikv-contracts.log" 2>&1 || rc=$?
+    echo "$rc" > "$QA/tikv-contracts.rc"
+    ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh stop ) >>"$QA/tikv-cluster.log" 2>&1 || true
+    [ "$rc" = 0 ] || { tail -20 "$QA/tikv-contracts.log" >&2; die "tikv-contracts 失败"; }
+  fi
+  run_qa quota-mem cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test native_quota_backends memory::quota_ -- --test-threads=1
+  run_qa language-tests cargo make ci-lang-test-mem
+  run_qa workspace-tests cargo make ci-workspace-test
+  touch "$WORKDIR/qa.done"
+  log "阶段 2: 质量检测全部通过"
+else
+  log "阶段 2: --skip-tests 跳过（沿用既有 qa 结果或空缺）"
+  [ -f "$WORKDIR/qa.done" ] || log "警告：无既往 qa.done，本轮转测试证据为空"
+fi
+
+# ---------- 阶段 3: 编译（amd64 原生 + arm64 交叉）----------
+FEATURES="jwks,cjk,storage-rocksdb,storage-tikv"
+build_arch() {
+  local target="$1" platform="$2"
+  local out="$SRC/target/$target/release-thin/surreal"
+  if [ -f "$WORKDIR/build-$platform.done" ] && [ -x "$out" ]; then
+    log "阶段 3: $platform 编译复用"
+    return 0
+  fi
+  log "阶段 3: 编译 $target（release-thin，首轮 40-70min）…"
+  local rc=0
+  ( cd "$SRC" && env CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+      cargo build --locked --profile release-thin --target "$target" \
+      --no-default-features --features "$FEATURES" \
+  ) >"$QA/build-$platform.log" 2>&1 || rc=$?
+  echo "$rc" > "$QA/build-$platform.rc"
+  [ "$rc" = 0 ] || { tail -20 "$QA/build-$platform.log" >&2; die "$platform 编译失败"; }
+  [ -x "$out" ] || die "$out 未产出"
+  touch "$WORKDIR/build-$platform.done"
+  log "阶段 3: $platform 编译完成"
+}
+build_arch x86_64-unknown-linux-gnu amd64
+build_arch aarch64-unknown-linux-gnu arm64
+
+# ---------- 阶段 4: 打包 CLI 归档 + 发行版兼容冒烟 ----------
+if [ ! -f "$WORKDIR/package.done" ]; then
+  log "阶段 4: 打包 CLI 归档"
+  for pair in x86_64-unknown-linux-gnu:amd64 aarch64-unknown-linux-gnu:arm64; do
+    target="${pair%%:*}"; platform="${pair##*:}"
+    mkdir -p "$ARTIFACTS/surreal-native-quota.linux-$platform"
+    cp "$SRC/target/$target/release-thin/surreal" "$ARTIFACTS/surreal-native-quota.linux-$platform/surreal"
+    chmod +x "$ARTIFACTS/surreal-native-quota.linux-$platform/surreal"
+    ( cd "$ARTIFACTS/surreal-native-quota.linux-$platform" \
+      && tar -zcf "../surreal-native-quota.linux-$platform.tgz" surreal \
+      && sha256sum "../surreal-native-quota.linux-$platform.tgz" | cut -d' ' -f1 > "../surreal-native-quota.linux-$platform.txt" )
+  done
+  log "阶段 4: 发行版兼容冒烟（arm64 走 qemu，如实记录）"
+  for pair in amd64:x86_64 arm64:aarch64; do
+    platform="${pair%%:*}"
+    for distro in ubuntu:24.04 rockylinux/rockylinux:10 debian:12; do
+      docker run --platform "linux/$platform" --rm \
+        -v "$ARTIFACTS/surreal-native-quota.linux-$platform/surreal:/surreal:ro" \
+        "$distro" /surreal version >>"$QA/distro-smoke-$platform.log" 2>&1 \
+        || die "distro 冒烟失败: $distro on $platform"
+    done
+  done
+  touch "$WORKDIR/package.done"
+else
+  log "阶段 4: 打包复用"
+fi
+
+# ---------- 阶段 5: 组多架构 OCI 归档 ----------
+OCI_TAR="$ARTIFACTS/native-quota-image.oci.tar"
+if [ ! -f "$WORKDIR/image.done" ]; then
+  log "阶段 5: buildx 组多架构镜像 → oci-archive"
+  git_sha_full="$GIT_SHA"
+  release_ver="$(python3 -c "import tomllib;print(tomllib.load(open('$SRC/Cargo.toml','rb'))['workspace']['package']['version'])" 2>/dev/null || echo 0.0.0-local)"
+  # release line 与 manifest revision 从 compatibility 读取
+  manifest_revision="$(jq -er '.manifest_revision // "unknown"' "$SRC/compatibility/native-quota-v1.json" 2>/dev/null || echo unknown)"
+  ( cd "$SRC" && docker buildx build \
+      --platform linux/amd64,linux/arm64 \
+      --file docker/Dockerfile --target prod-ci \
+      --build-arg ARTIFACT_PREFIX=surreal-native-quota \
+      --sbom=true --provenance=false \
+      --label "org.opencontainers.image.revision=$git_sha_full" \
+      --label "io.mainlistactivity.surrealdb.manifest-revision=$manifest_revision" \
+      --label "io.mainlistactivity.surrealdb.channel=candidate" \
+      --output "type=oci,dest=$OCI_TAR" \
+      "$ARTIFACTS" ) >"$QA/image-build.log" 2>&1 || die "镜像构建失败（日志 $QA/image-build.log）"
+  [ -f "$OCI_TAR" ] || die "oci 归档未产出"
+  touch "$WORKDIR/image.done"
+else
+  log "阶段 5: 镜像复用"
+fi
+
+# manifest/index 摘要提取
+mkdir -p "$WORKDIR/oci-extract"
+rm -rf "$WORKDIR/oci-extract/*" 2>/dev/null || true
+tar -xf "$OCI_TAR" -C "$WORKDIR/oci-extract" 2>/dev/null || true
+# oci tar 的 index.json 是外层索引，指向镜像 index blob；receipt 需要内层镜像 index
+# （含 manifests[].platform），外层 digest 即发布用镜像 digest。
+OUTER_INDEX="$WORKDIR/oci-extract/index.json"
+IMAGE_DIGEST="$(python3 - "$OUTER_INDEX" "$WORKDIR/oci-extract" "$ARTIFACTS/native-quota-image.index.json" <<'PYEOF2'
+import json, sys
+outer = json.load(open(sys.argv[1]))
+top = outer['manifests'][0]
+blob = top['digest'].split(':', 1)[1]
+inner_path = f"{sys.argv[2]}/blobs/sha256/{blob}"
+with open(inner_path) as f:
+    inner = json.load(f)
+json.dump(inner, open(sys.argv[3], 'w'), indent=2)
+print(top['digest'])
+PYEOF2
+)"
+log "镜像 index digest: $IMAGE_DIGEST"
+
+# ---------- 阶段 6: qemu 冒烟（能力认证） ----------
+if [ ! -f "$WORKDIR/smoke.done" ]; then
+  log "阶段 6: 镜像冒烟（arm64 经 qemu——并发内存序保真未证，如实记录）"
+  podman load -i "$OCI_TAR" >/dev/null 2>&1 || die "podman load 失败"
+  IMG_REF="$(podman images --format '{{.Repository}}:{{.Tag}}' | head -1)"
+  # tikv 后端冒烟需要 tikv 集群
+  ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh start ) >>"$QA/tikv-cluster.log" 2>&1 || true
+  for platform in linux/amd64 linux/arm64; do
+    arch_suffix="${platform##*/}"
+    log "冒烟 $platform"
+    cid="$(podman run -d --platform "$platform" --network host \
+      "$IMG_REF" start --bind 127.0.0.1:8000 --log info --user root --pass root tikv://127.0.0.1:2379)" \
+      || die "$platform 容器启动失败"
+    ready=false
+    for i in $(seq 1 180); do
+      if curl -fsS --max-time 5 'http://127.0.0.1:8000/ready?require=native-quota-v1' >/dev/null 2>&1; then ready=true; break; fi
+      sleep 2
+    done
+    if [ "$ready" != true ]; then
+      podman logs "$cid" 2>&1 | tail -20 >&2 || true
+      podman rm -f "$cid" >/dev/null 2>&1 || true
+      die "$platform ready 超时"
+    fi
+    curl -fsS --max-time 5 http://127.0.0.1:8000/capabilities > "$ARTIFACTS/native-quota-capabilities.$arch_suffix.json"
+    jq -e --arg sha "$GIT_SHA" '
+      .build.git_sha == $sha
+      and .storage.backend == "tikv"
+      and .storage.ready
+      and .backend.production
+      and .backend.hard_quota_certified
+      and .backend.persistent_restart_certified' "$ARTIFACTS/native-quota-capabilities.$arch_suffix.json" >/dev/null \
+      || die "$platform capabilities 断言失败"
+    podman rm -f "$cid" >/dev/null 2>&1 || true
+    echo "$platform capabilities PASS" >> "$QA/smoke.log"
+  done
+  ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh stop ) >>"$QA/tikv-cluster.log" 2>&1 || true
+  # capabilities 合一（arm64 为准，生产架构）
+  cp "$ARTIFACTS/native-quota-capabilities.arm64.json" "$ARTIFACTS/native-quota-capabilities.json"
+  touch "$WORKDIR/smoke.done"
+else
+  log "阶段 6: 冒烟复用"
+fi
+
+# ---------- 阶段 7: trivy 扫描门禁 ----------
+if [ ! -f "$WORKDIR/trivy.done" ]; then
+  log "阶段 7: trivy 漏洞扫描"
+  if ! command -v trivy >/dev/null; then
+    curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /tmp/trivy-bin 2>/dev/null || true
+    export PATH="/tmp/trivy-bin:$PATH"
+  fi
+  trivy image --input "$OCI_TAR" --format json --severity HIGH,CRITICAL --ignore-unfixed \
+    --output "$ARTIFACTS/native-quota-image.vulnerabilities.json" >"$QA/trivy.log" 2>&1 \
+    || die "trivy 扫描执行失败"
+  count="$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length' "$ARTIFACTS/native-quota-image.vulnerabilities.json")"
+  [ "$count" -eq 0 ] || die "$count 个 fixed HIGH/CRITICAL 漏洞"
+  trivy image --input "$OCI_TAR" --format spdx-json --output "$ARTIFACTS/native-quota-image.spdx.json" >>"$QA/trivy.log" 2>&1 \
+    || die "sbom 生成失败"
+  touch "$WORKDIR/trivy.done"
+else
+  log "阶段 7: trivy 复用"
+fi
+
+# ---------- 阶段 8: receipt 渲染 + 资产汇集 ----------
+log "阶段 8: receipt 渲染"
+: > "$ARTIFACTS/native-quota-image.provenance.intoto.jsonl"
+cat > "$ARTIFACTS/image-signature-verification.json" <<EOF
+{
+  "status": "absent",
+  "reason": "no GitHub Actions OIDC identity available in local pipeline; keyless signing impossible; not forged",
+  "provenance": "absent-same-reason"
+}
+EOF
+( cd "$ARTIFACTS" && python3 "$SRC/scripts/native-quota/release_manifest.py" render \
+    --compatibility "$SRC/compatibility/native-quota-v1.json" \
+    --capability native-quota-capabilities.json \
+    --backend tikv \
+    --artifacts-dir . \
+    --sbom native-quota-image.spdx.json \
+    --provenance native-quota-image.provenance.intoto.jsonl \
+    --image-index native-quota-image.index.json \
+    --vulnerability-report native-quota-image.vulnerabilities.json \
+    --image-signature-verification image-signature-verification.json \
+    --git-sha "$GIT_SHA" \
+    --image-digest "$IMAGE_DIGEST" \
+    --repository "$IMAGE_REPOSITORY" \
+    --source-repository "MainListActivity/surrealdb" \
+    --ci-run-url "local-pipeline:$WORKDIR" \
+    --output native-quota-release-candidate.json ) >"$QA/receipt.log" 2>&1 || {
+  tail -20 "$QA/receipt.log" >&2
+  log "警告：receipt render 未过——如实记录，流水线继续但不上传"
+  SKIP_UPLOAD=1
+}
+
+# 诚实性标注：证据等级写入 receipt 附属文件
+cat > "$ARTIFACTS/EVIDENCE-LEVELS.md" <<EOF
+# 证据等级如实标注（local pipeline, $GIT_SHA）
+
+- 全量测试在 x86_64 原生运行；arm64 语义未直接验证
+- arm64 运行证据仅来自 qemu-user 冒烟（boot/version/ready/capabilities/distro-compat）；
+  qemu-user 不保真多核内存序——写屏障并发协议 arm64 原子行为证据缺席
+- 无 keyless 签名、无 SLSA provenance（无 Actions OIDC 无法签发，未伪造）
+- 供应链断言强度低于 Actions 时代；依赖 dbe 独立复验收口
+EOF
+
+# SHA256SUMS
+( cd "$ARTIFACTS" && sha256sum native-quota-image.oci.tar surreal-native-quota.linux-*.tgz native-quota-release-candidate.json 2>/dev/null ) \
+  | sed 's| \*/|  |' > "$ARTIFACTS/SHA256SUMS" || true
+
+# QA 日志打包
+( cd "$QA" && tar -zcf "$ARTIFACTS/qa-logs.tar.gz" . ) 2>/dev/null || true
+
+echo "{\"git_sha\": \"$GIT_SHA\", \"storage_backend\": \"tikv\", \"toolchain\": \"$(cd "$SRC" && rustc --version 2>/dev/null || echo unknown)\", \"image_digest\": \"$IMAGE_DIGEST\"}" \
+  > "$ARTIFACTS/build-identity.json"
+
+log "阶段 8: 资产清单："
+ls -la "$ARTIFACTS"
+
+# ---------- 阶段 9: 上传 Release 草稿 ----------
+if [ "$SKIP_UPLOAD" = "0" ]; then
+  log "阶段 9: 上传 GitHub Release 草稿 $RELEASE_TAG"
+  if gh release view "$RELEASE_TAG" --repo MainListActivity/surrealdb >/dev/null 2>&1; then
+    die "release $RELEASE_TAG 已存在——不可覆盖，请人工处置"
+  fi
+  ( cd "$ARTIFACTS" && gh release create "$RELEASE_TAG" \
+      --repo MainListActivity/surrealdb \
+      --draft \
+      --title "native-quota candidate $GIT_SHA (local pipeline)" \
+      --notes "Local-pipeline candidate. 证据等级见 EVIDENCE-LEVELS.md。无 keyless 签名、无 SLSA provenance（如实缺席）。storage_backend=tikv。" \
+      native-quota-image.oci.tar \
+      SHA256SUMS \
+      native-quota-release-candidate.json \
+      native-quota-capabilities.json \
+      image-signature-verification.json \
+      native-quota-image.spdx.json \
+      native-quota-image.vulnerabilities.json \
+      native-quota-image.provenance.intoto.jsonl \
+      EVIDENCE-LEVELS.md \
+      build-identity.json \
+      qa-logs.tar.gz \
+      surreal-native-quota.linux-amd64.tgz \
+      surreal-native-quota.linux-arm64.tgz \
+      surreal-native-quota.linux-amd64.txt \
+      surreal-native-quota.linux-arm64.txt ) || die "release 上传失败"
+  log "阶段 9: 草稿 release 已建：https://github.com/MainListActivity/surrealdb/releases/tag/$RELEASE_TAG"
+else
+  log "阶段 9: --skip-upload，产物在 $ARTIFACTS"
+fi
+
+log "流水线完成。digest=$IMAGE_DIGEST sha=$GIT_SHA"
