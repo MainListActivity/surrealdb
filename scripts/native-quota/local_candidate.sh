@@ -139,6 +139,19 @@ else
   log "阶段 1: 检出复用"
 fi
 
+# 版本串注入：原 candidate 工作流以 version-override/build-metadata 传入编译，
+# 缺了它二进制退回 CARGO_PKG_VERSION 裸版本（实证裸 4.0.1），而生产
+# parse_version 的正则要求 -native-quota.N 后缀，裸版本会被直接拒绝——发布阻断级。
+# 序号来源与 CI 一致：compatibility/native-quota-v1.json 的 fork_release。
+RELEASE_VERSION="$(jq -er '.fork_release' "$SRC/compatibility/native-quota-v1.json")" || die "fork_release 缺失"
+case "$RELEASE_VERSION" in
+  *-native-quota.*) ;;
+  *) die "fork_release 缺 native-quota 序号后缀：$RELEASE_VERSION" ;;
+esac
+SHORT_SHA="$(printf '%s' "$GIT_SHA" | cut -c1-12)"
+export SURREAL_BUILD_VERSION="$RELEASE_VERSION"
+export SURREAL_BUILD_METADATA="sha.$SHORT_SHA"
+
 # ---------- 阶段 2: 质量检测 ----------
 if [ "$run_build_part" = 0 ]; then
   log "阶段 2: package-only 跳过"
@@ -229,6 +242,40 @@ if [ "$run_build_part" = 1 ]; then
 else
   log "阶段 3: package-only 跳过（复用 build 段产物）"
   [ -f "$WORKDIR/build-amd64.done" ] || die "缺 build-amd64.done——先跑 --stage build"
+fi
+
+# ---------- 阶段 3.5: 版本串断言 ----------
+# 门禁：版本串缺 -native-quota.N 后缀或 sha 不等于构建提交即失败（dbe 复验发现的
+# 裸 4.0.1 缺陷即由此拦截）。本地编译架构严格比对构建提交；外部供给的 arm64
+# 只能断言后缀在、如实记录其实际嵌入 sha（跨机产出，构建提交归产出方）。
+if [ ! -f "$WORKDIR/version-assert.done" ]; then
+  log "阶段 3.5: 版本串断言"
+  rc=0
+  (
+    for pair in "x86_64-unknown-linux-gnu amd64" "aarch64-unknown-linux-gnu arm64"; do
+      target="${pair%% *}"; platform="${pair##* }"
+      bin="$CARGO_TARGET_DIR/$target/release-thin/surreal"
+      [ -x "$bin" ] || { echo "$platform 二进制缺失"; exit 1; }
+      out="$("$bin" version 2>&1)" || { echo "$platform version 执行失败: $out"; exit 1; }
+      echo "$platform: $out"
+      case "$out" in
+        *"$RELEASE_VERSION"*) ;;
+        *) echo "$platform 缺 release 版本串 $RELEASE_VERSION"; exit 1 ;;
+      esac
+      if [ "$platform" = "arm64" ] && [ -n "$EXT_ARM64_BIN" ]; then
+        echo "$platform 外部供给，嵌入 sha 如实记录：$out"
+      else
+        case "$out" in
+          *"sha.$SHORT_SHA"*) ;;
+          *) echo "$platform 版本串 sha 不等于构建提交 sha.$SHORT_SHA"; exit 1 ;;
+        esac
+      fi
+    done
+  ) >"$QA/version-assert.log" 2>&1 || rc=$?
+  echo "$rc" > "$QA/version-assert.rc"
+  [ "$rc" = 0 ] || { cat "$QA/version-assert.log" >&2; die "版本串断言失败"; }
+  touch "$WORKDIR/version-assert.done"
+  log "阶段 3.5: 版本串断言通过"
 fi
 
 # ---------- 阶段 4: 打包 CLI 归档 + 发行版兼容冒烟 ----------
