@@ -103,8 +103,16 @@ async fn quiesce_contract(ds: Arc<Datastore>) {
 		}));
 	}
 
-	// Let the pressure reach the store, then quiesce.
-	tokio::time::sleep(Duration::from_millis(200)).await;
+	// Let the pressure reach the store, then quiesce. The first write against a
+	// fresh store also creates the table catalog entry, which is far slower on a
+	// loaded machine than any fixed sleep can cover: arming the barrier before
+	// one commit lands would refuse every write and leave the table absent, so
+	// the contract waits for evidence of pressure instead of a wall-clock guess.
+	let deadline = web_time::Instant::now() + Duration::from_secs(30);
+	while committed.load(Ordering::Relaxed) == 0 {
+		assert!(web_time::Instant::now() < deadline, "writers landed nothing in 30s");
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
 	let token =
 		run_token(&ds, "ALTER SYSTEM QUIESCE WRITES TIMEOUT 30s LEASE 120s", &Session::owner())
 			.await;
