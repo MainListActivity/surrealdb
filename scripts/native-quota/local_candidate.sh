@@ -530,7 +530,10 @@ fi
 
 # ---------- 阶段 8: receipt 渲染 + 资产汇集 ----------
 log "阶段 8: receipt 渲染"
-: > "$ARTIFACTS/native-quota-image.provenance.intoto.jsonl"
+# 空文件上传 GitHub Release 资产会被 HTTP 400 Bad Content-Length 拒绝（实证）；
+# provenance 的缺席用一行机器可读 JSON 记录，语义不变、可传可验。
+printf '%s\n' '{"statement_type":"absent","reason":"no GitHub Actions OIDC identity in local pipeline; SLSA provenance cannot be issued and is not forged"}' \
+  > "$ARTIFACTS/native-quota-image.provenance.intoto.jsonl"
 cat > "$ARTIFACTS/image-signature-verification.json" <<EOF
 {
   "status": "absent",
