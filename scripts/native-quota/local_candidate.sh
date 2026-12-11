@@ -178,6 +178,10 @@ elif [ "$SKIP_TESTS" = "0" ]; then
   run_qa quota-mem cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test native_quota_backends memory::quota_ -- --test-threads=1
   run_qa language-tests cargo make ci-lang-test-mem
   run_qa workspace-tests cargo make ci-workspace-test
+  # 测试二进制 95% 是调试信息（实证 234M→11M）：rc=0 落盘后全部 strip，
+  # 否则本机磁盘撑不住后续阶段。cargo 指纹校验不读输出内容，strip 不触发重编译。
+  find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f -size +20M -executable ! -name '*.*' \
+    -exec strip {} + 2>/dev/null || true
   touch "$WORKDIR/qa.done"
   log "阶段 2: 质量检测全部通过"
 else
