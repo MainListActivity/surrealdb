@@ -113,7 +113,9 @@ command -v python3 >/dev/null || die "需要 python3"
 rustup target list --installed 2>/dev/null | grep -q aarch64-unknown-linux-gnu \
   || die "需要 rustup target add aarch64-unknown-linux-gnu"
 avail_kb="$(df --output=avail "$WORKDIR" | tail -1)"
-[ "$avail_kb" -gt 20971520 ] || die "磁盘余量不足 20G（当前 $((avail_kb/1024/1024))G）"
+# 增量编译已禁用（CARGO_INCREMENTAL=0），磁盘大头只剩 crate 级产物与测试二进制：
+# 实测全量一轮约 12G，预检下限随之收窄；若恢复增量编译此下限必须调回 20G+。
+[ "$avail_kb" -gt 12582912 ] || die "磁盘余量不足 12G（当前 $((avail_kb/1024/1024))G）"
 log "预检通过（磁盘余 $((avail_kb/1024/1024))G）"
 
 # ---------- 阶段 1: 干净检出 ----------
