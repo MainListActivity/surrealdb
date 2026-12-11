@@ -361,8 +361,13 @@ log "镜像 index digest: $IMAGE_DIGEST"
 # ---------- 阶段 6: qemu 冒烟（能力认证） ----------
 if [ ! -f "$WORKDIR/smoke.done" ]; then
   log "阶段 6: 镜像冒烟（arm64 经 qemu——并发内存序保真未证，如实记录）"
-  podman load -i "$OCI_TAR" >/dev/null 2>&1 || die "podman load 失败"
-  IMG_REF="$(podman images --format '{{.Repository}}:{{.Tag}}' | head -1)"
+  # 镜像无名称注解（buildx 未带 -t），load 后是 <none>——必须用 Id 引用，repo:tag 不可靠
+  LOAD_OUT="$(podman load -i "$OCI_TAR" 2>/dev/null)" || die "podman load 失败"
+  echo "$LOAD_OUT" > "$QA/podman-load.log"
+  IMG_REF="$(echo "$LOAD_OUT" | sed -n 's/.*Loaded image(s): //p' | tr -d '[:space:]' | head -1)"
+  [ -n "$IMG_REF" ] || IMG_REF="$(podman images --format '{{.Id}}' | head -1)"
+  [ -n "$IMG_REF" ] || die "load 后取不到镜像引用"
+  echo "IMG_REF=$IMG_REF" >> "$QA/podman-load.log"
   # tikv 后端冒烟需要 tikv 集群
   tikv_start >>"$QA/tikv-cluster.log" 2>&1 || true
   for platform in linux/amd64 linux/arm64; do
