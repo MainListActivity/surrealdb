@@ -459,7 +459,7 @@ mod tikv {
 	/// stays shared.
 	async fn second_writer_invalidates_contract(ds: Arc<Datastore>) {
 		// A stranded commit holds the drain open, so the activation is armed and
-		/// waiting when the second writer joins — the join lands inside the drain,
+		// waiting when the second writer joins — the join lands inside the drain,
 		// not before it.
 		let (epoch, shard) = ds.live_writes_for_test().hold_commit_for_test();
 		let activation = {
@@ -496,7 +496,7 @@ mod tikv {
 		assert!(error.contains("single-writer"), "the violation must be named: {error}");
 
 		// The token is retired — the barrier is invalidated, not merely
-		/// unanswered: later writes are no longer refused, which is safe because
+		// unanswered: later writes are no longer refused, which is safe because
 		// the maintenance relying on continuity reads the invalidation from the
 		// missing or mismatched token and discards its work.
 		assert!(
