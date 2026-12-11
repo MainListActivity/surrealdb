@@ -61,6 +61,10 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target/lc-shared}"
 # 一次性流水线用不到 crate 内增量格架：两次运行之间 cargo 的 crate 级产物缓存
 # 已经足够，增量格架在本机占 14G+ 磁盘且每次都重积，关掉只损失跨进程的重编译速度。
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+# 干净检出是 git archive（无 .git），server/build.rs 的 git rev-parse 拿不到 sha，
+# 而缓存复用会把最早在活仓库编译时嵌入的 sha 带进来（实证嵌入 3788afa 而非本 sha）。
+# build.rs 官方支持 SURREAL_BUILD_GIT_SHA 覆盖并 rerun-if-env-changed——显式钉死。
+export SURREAL_BUILD_GIT_SHA="$GIT_SHA"
 mkdir -p "$CARGO_TARGET_DIR"
 
 RELEASE_TAG="candidate-$GIT_SHA"
