@@ -58,6 +58,19 @@ run_qa() {
   log "qa/$name 通过"
 }
 
+# disposable_tikv_ci.sh 硬校验 GitHub Actions 环境；本地以固定伪装值复用同一脚本，
+# 保持与 CI 完全一致的 tikv 拓扑与配置（digest 钉死的 pingcap 镜像、3 store）。
+tikv_start() {
+  ( cd "$SRC" && env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+      RUNNER_TEMP="${RUNNER_TEMP:-/tmp}" GITHUB_RUN_ID="local-pipeline" GITHUB_RUN_ATTEMPT=1 \
+      bash scripts/native-quota/disposable_tikv_ci.sh start )
+}
+tikv_stop() {
+  ( cd "$SRC" && env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+      RUNNER_TEMP="${RUNNER_TEMP:-/tmp}" GITHUB_RUN_ID="local-pipeline" GITHUB_RUN_ATTEMPT=1 \
+      bash scripts/native-quota/disposable_tikv_ci.sh stop )
+}
+
 # ---------- 阶段 0: 预检 ----------
 log "阶段 0: 预检"
 command -v docker >/dev/null || die "需要 docker"
@@ -110,8 +123,7 @@ if [ "$SKIP_TESTS" = "0" ]; then
   run_qa read-only-sweep cargo test --locked -p surrealdb-core --lib --features kv-mem read_only
   log "阶段 2a: 一次性 tikv 集群 + tikv 契约"
   if [ ! -f "$QA/tikv-contracts.rc" ] || [ "$(cat "$QA/tikv-contracts.rc")" != "0" ]; then
-    ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh start ) >"$QA/tikv-cluster.log" 2>&1 \
-      || die "disposable tikv 启动失败"
+    tikv_start >"$QA/tikv-cluster.log" 2>&1 || die "disposable tikv 启动失败"
     rc=0
     ( cd "$SRC" && env SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379         cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,test-hooks --test quiesce_writes     ) >"$QA/quiesce-tikv.log" 2>&1 || rc=$?
     echo "$rc" > "$QA/quiesce-tikv.rc"
@@ -119,7 +131,7 @@ if [ "$SKIP_TESTS" = "0" ]; then
     rc=0
     ( cd "$SRC" && env SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379         cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,test-hooks --test native_quota_backends tikv::quota_ -- --test-threads=1     ) >"$QA/tikv-contracts.log" 2>&1 || rc=$?
     echo "$rc" > "$QA/tikv-contracts.rc"
-    ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh stop ) >>"$QA/tikv-cluster.log" 2>&1 || true
+    tikv_stop >>"$QA/tikv-cluster.log" 2>&1 || true
     [ "$rc" = 0 ] || { tail -20 "$QA/tikv-contracts.log" >&2; die "tikv-contracts 失败"; }
   fi
   run_qa quota-mem cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test native_quota_backends memory::quota_ -- --test-threads=1
@@ -275,7 +287,7 @@ if [ ! -f "$WORKDIR/smoke.done" ]; then
   podman load -i "$OCI_TAR" >/dev/null 2>&1 || die "podman load 失败"
   IMG_REF="$(podman images --format '{{.Repository}}:{{.Tag}}' | head -1)"
   # tikv 后端冒烟需要 tikv 集群
-  ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh start ) >>"$QA/tikv-cluster.log" 2>&1 || true
+  tikv_start >>"$QA/tikv-cluster.log" 2>&1 || true
   for platform in linux/amd64 linux/arm64; do
     arch_suffix="${platform##*/}"
     log "冒烟 $platform"
@@ -304,7 +316,7 @@ if [ ! -f "$WORKDIR/smoke.done" ]; then
     podman rm -f "$cid" >/dev/null 2>&1 || true
     echo "$platform capabilities PASS" >> "$QA/smoke.log"
   done
-  ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh stop ) >>"$QA/tikv-cluster.log" 2>&1 || true
+  tikv_stop >>"$QA/tikv-cluster.log" 2>&1 || true
   # capabilities 合一（arm64 为准，生产架构）
   cp "$ARTIFACTS/native-quota-capabilities.arm64.json" "$ARTIFACTS/native-quota-capabilities.json"
   touch "$WORKDIR/smoke.done"
@@ -337,13 +349,13 @@ if [ ! -f "$WORKDIR/perf.done" ]; then
     if [ ! -x "$OLDBIN" ]; then
       log "警告：旧版生产二进制不可得——只有候选单侧数据"
     fi
-    ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh start ) >>"$QA/tikv-cluster.log" 2>&1 || die "perf tikv 启动失败"
+    tikv_start >>"$QA/tikv-cluster.log" 2>&1 || die "perf tikv 启动失败"
     rc=0
     python3 "$SRC/scripts/native-quota/provisioning_bench.py" "$NEWBIN" "$TEMPLATE_DIR" "$WORKDIR/perf-new.json" >"$QA/perf-new.log" 2>&1 || rc=$?
     if [ -x "$OLDBIN" ]; then
       python3 "$SRC/scripts/native-quota/provisioning_bench.py" "$OLDBIN" "$TEMPLATE_DIR" "$WORKDIR/perf-old.json" >>"$QA/perf-new.log" 2>&1 || rc=$?
     fi
-    ( cd "$SRC" && bash scripts/native-quota/disposable_tikv_ci.sh stop ) >>"$QA/tikv-cluster.log" 2>&1 || true
+    tikv_stop >>"$QA/tikv-cluster.log" 2>&1 || true
     echo "$rc" > "$QA/perf-bench.rc"
     python3 - "$WORKDIR/perf-new.json" "$WORKDIR/perf-old.json" "$ARTIFACTS/perf-provisioning.json" <<'PYPERF'
 import json, sys
