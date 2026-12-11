@@ -333,8 +333,12 @@ fi
 # 与文件名一致、index 引用的 manifest 链完整。格式混淆或内容损坏在此即停。
 log "阶段 5b: OCI 布局自验"
 python3 - "$OCI_TAR" "$WORKDIR/oci-extract" <<'PYOCI' || die "OCI 布局自验失败"
-import hashlib, json, os, sys, tarfile, tempfile
+import hashlib, json, os, shutil, sys, tarfile, tempfile
 tar_path, ex = sys.argv[1], sys.argv[2]
+# blob 以只读权限落盘（tar 保真），重复抽取前必须先把旧树清掉，
+# 否则幂等重跑在覆盖只读 blob 时 Permission denied（实证）。
+if os.path.isdir(ex):
+    shutil.rmtree(ex)
 os.makedirs(ex, exist_ok=True)
 with tarfile.open(tar_path) as tf:
     names = tf.getnames()
