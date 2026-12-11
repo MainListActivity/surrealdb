@@ -1,5 +1,6 @@
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::IntoResponse;
@@ -15,6 +16,7 @@ use surrealdb_core::kvs::Datastore;
 use surrealdb_core::mem::RefusalSite;
 use surrealdb_core::rpc::format::{Format, PROTOCOLS};
 use surrealdb_rpc::DbResponse;
+
 use surrealdb_rpc::capabilities::RouteTarget;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -28,9 +30,53 @@ use crate::cnf;
 use crate::cnf::HTTP_MAX_RPC_BODY_SIZE;
 use crate::ntw::error::Error as NetError;
 use crate::rpc::RpcState;
+
 use crate::rpc::format::HttpFormat;
 use crate::rpc::socket::{RpcSocket, RpcUpgrade};
 use crate::rpc::websocket::Websocket;
+
+/// Aggregation window for the missing-protocol warning: a client that never
+/// sets the header connects several times a minute in production, and each
+/// connection used to log three lines.
+const PROTOCOL_WARN_WINDOW: Duration = Duration::from_secs(300);
+
+static PROTOCOL_WARN_GATE: Mutex<ProtocolWarnGate> = Mutex::new(ProtocolWarnGate::new());
+
+/// Time-windowed aggregation for one repeated warning class. `hit` returns
+/// `Some(suppressed)` exactly once per window — on the first hit of a fresh
+/// window — carrying the number of hits swallowed during the window that just
+/// ended; every other hit returns `None` and stays silent. The lock is a
+/// std mutex because the critical section is a few integer compares and never
+/// crosses an await.
+struct ProtocolWarnGate {
+	window_start: Option<web_time::Instant>,
+	suppressed: u64,
+}
+
+impl ProtocolWarnGate {
+	const fn new() -> Self {
+		Self {
+			window_start: None,
+			suppressed: 0,
+		}
+	}
+
+	fn hit(&mut self, now: web_time::Instant) -> Option<u64> {
+		match self.window_start {
+			Some(start) if now.duration_since(start) < PROTOCOL_WARN_WINDOW => {
+				self.suppressed += 1;
+				None
+			}
+			_ => {
+				let suppressed = self.suppressed;
+				self.window_start = Some(now);
+				self.suppressed = 0;
+				Some(suppressed)
+			}
+		}
+	}
+}
+
 
 pub fn router() -> Router<Arc<RpcState>> {
 	Router::new()
@@ -70,11 +116,21 @@ async fn get_handler(
 	}
 	// Check that a valid header has been specified
 	if headers.get(SEC_WEBSOCKET_PROTOCOL).is_none() {
-		warn!("A connection was made without a specified protocol.");
-		warn!(
-			"Automatic inference of the protocol format is deprecated in SurrealDB 2.0 and will be removed in SurrealDB 3.0."
-		);
-		warn!("Please upgrade any client to ensure that the connection format is specified.");
+		// Clients that never set the protocol header hit this on every
+		// connection, so the warning is aggregated over a time window: the
+		// first hit in a window logs one line carrying the number of hits
+		// suppressed during the window before it, and the rest of the window
+		// stays silent. No peer addresses or query content are recorded.
+		let suppressed = PROTOCOL_WARN_GATE
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.hit(web_time::Instant::now());
+		if let Some(suppressed) = suppressed {
+			warn!(
+				"A connection was made without a specified protocol; automatic inference of the protocol format is deprecated since SurrealDB 2.0 and will be removed in SurrealDB 3.0, upgrade clients to specify the connection format ({suppressed} further occurrences suppressed in the last {}s)",
+				PROTOCOL_WARN_WINDOW.as_secs(),
+			);
+		}
 	}
 	// Check if there is a connection id header specified
 	let id = match headers.get(SurrealId::name()) {
@@ -228,4 +284,46 @@ async fn post_handler(
 		Err(err) => DbResponse::failure(req_id, client_session, err),
 	};
 	Ok(out_fmt.res_http(db_response)?)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn first_hit_logs_immediately() {
+		let mut gate = ProtocolWarnGate::new();
+		let now = web_time::Instant::now();
+		assert_eq!(gate.hit(now), Some(0));
+	}
+
+	#[test]
+	fn hits_inside_window_are_suppressed_and_counted() {
+		let mut gate = ProtocolWarnGate::new();
+		let start = web_time::Instant::now();
+		assert_eq!(gate.hit(start), Some(0));
+		for i in 1..=4 {
+			let at = start + Duration::from_secs(i * 10);
+			assert_eq!(gate.hit(at), None);
+		}
+		// The first hit of the next window reports the four swallowed hits.
+		let at = start + PROTOCOL_WARN_WINDOW + Duration::from_secs(1);
+		assert_eq!(gate.hit(at), Some(4));
+		// The new window starts clean.
+		assert_eq!(gate.hit(at + Duration::from_secs(1)), None);
+	}
+
+	#[test]
+	fn sparse_hits_log_every_window_without_carryover() {
+		let mut gate = ProtocolWarnGate::new();
+		let start = web_time::Instant::now();
+		assert_eq!(gate.hit(start), Some(0));
+		// One hit per window: every hit is the first of a fresh window and
+		// therefore logs, with nothing suppressed.
+		let mut at = start;
+		for _ in 0..5 {
+			at = at + PROTOCOL_WARN_WINDOW + Duration::from_secs(1);
+			assert_eq!(gate.hit(at), Some(0));
+		}
+	}
 }
