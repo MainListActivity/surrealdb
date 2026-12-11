@@ -897,7 +897,7 @@ impl Visitor for ArrivalVisitor {
 			session_duration: _,
 			comment: _,
 		} []
-		visit_alter_system(AlterSystemStatement) { query_timeout: _, compact: _, compatibility: _ } []
+		visit_alter_system(AlterSystemStatement) { query_timeout: _, compact: _, compatibility: _, quiesce_writes: _, unquiesce: _ } []
 		visit_alter_namespace(AlterNamespaceStatement) { compact: _ } []
 		visit_alter_database(AlterDatabaseStatement) { name: _, compact: _, compatibility: _ } []
 		visit_alter_table(AlterTableStatement) {

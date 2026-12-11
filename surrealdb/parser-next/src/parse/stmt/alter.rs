@@ -129,6 +129,10 @@ impl<'a, 's> Parser<'a, 's> {
 				self.flag_clause(Cl::Compact)?;
 			} else if t.kw == Kw::Compatibility {
 				self.uint_clause(Cl::Compatibility)?;
+			} else if t.kw == Kw::Quiesce {
+				self.quiesce_writes_clause()?;
+			} else if t.kw == Kw::Unquiesce {
+				self.flag_clause(Cl::Unquiesce)?;
 			} else if t.kw == Kw::None && (t.kind == T::Ident || t.kind == T::EscIdent) {
 				if self.ident_is(t, "QUERY_TIMEOUT", false) {
 					self.expr_clause(Cl::QueryTimeout)?;
@@ -144,6 +148,33 @@ impl<'a, 's> Parser<'a, 's> {
 			return Err(self.unexpected("`COMPACT`, `COMPATIBILITY`, `DROP` or `QUERY_TIMEOUT`"));
 		}
 		Ok(())
+	}
+
+	/// `QUIESCE WRITES [TIMEOUT duration] [LEASE duration]` as one clause:
+	/// `a` indexes `extra` as `[timeout or NONE, lease or NONE]`.
+	fn quiesce_writes_clause(&mut self) -> R<()> {
+		let t = self.bump();
+		let first = self.ast.nodes.len();
+		self.expect_kw(Kw::Writes, "WRITES")?;
+		let mut timeout = NONE;
+		let mut lease = NONE;
+		loop {
+			if self.eat_kw(Kw::Timeout) {
+				if timeout != NONE {
+					return Err(self.unexpected("one `TIMEOUT`"));
+				}
+				timeout = self.duration_lit()?;
+			} else if self.eat_kw(Kw::Lease) {
+				if lease != NONE {
+					return Err(self.unexpected("one `LEASE`"));
+				}
+				lease = self.duration_lit()?;
+			} else {
+				break;
+			}
+		}
+		let rec = self.record(&[timeout, lease]);
+		self.push_clause(Cl::QuiesceWrites, rec, 0, t.start, first)
 	}
 
 	/// `[name] { COMPACT | COMPATIBILITY level }…` after `ALTER DATABASE`:
