@@ -65,6 +65,9 @@ export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 # 而缓存复用会把最早在活仓库编译时嵌入的 sha 带进来（实证嵌入 3788afa 而非本 sha）。
 # build.rs 官方支持 SURREAL_BUILD_GIT_SHA 覆盖并 rerun-if-env-changed——显式钉死。
 export SURREAL_BUILD_GIT_SHA="$GIT_SHA"
+# qemu-user 执行动态链接的 aarch64 二进制时必须能定位 guest 动态加载器；
+# binfmt 本身不会推断交叉工具链根目录。
+export QEMU_LD_PREFIX="${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu}"
 mkdir -p "$CARGO_TARGET_DIR"
 
 RELEASE_TAG="candidate-$GIT_SHA"
@@ -114,8 +117,10 @@ command -v skopeo >/dev/null || die "需要 skopeo"
 command -v jq >/dev/null || die "需要 jq"
 command -v gh >/dev/null || die "需要 gh"
 command -v python3 >/dev/null || die "需要 python3"
-rustup target list --installed 2>/dev/null | grep -q aarch64-unknown-linux-gnu \
+( cd "$REPO_ROOT" && rustup target list --installed 2>/dev/null ) | grep -q aarch64-unknown-linux-gnu \
   || die "需要 rustup target add aarch64-unknown-linux-gnu"
+[ -e /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 ] \
+  || die "需要 aarch64 动态加载器（gcc-aarch64-linux-gnu 运行库）"
 avail_kb="$(df --output=avail "$WORKDIR" | tail -1)"
 # 增量编译已禁用（CARGO_INCREMENTAL=0），磁盘大头只剩 crate 级产物与测试二进制：
 # 实测全量一轮约 12G，预检下限随之收窄；若恢复增量编译此下限必须调回 20G+。
@@ -192,7 +197,14 @@ elif [ "$SKIP_TESTS" = "0" ]; then
     tikv_stop >>"$QA/tikv-cluster.log" 2>&1 || true
     [ "$rc" = 0 ] || { tail -20 "$QA/tikv-contracts.log" >&2; die "tikv-contracts 失败"; }
   fi
-  run_qa quota-mem cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test native_quota_backends memory::quota_ -- --test-threads=1
+  # CI 先枚举再断言计数，防止过滤器拼错导致 running 0 tests 假绿；
+  # 模块名是 mem，不是 memory（实证 memory::quota_ 会 0/7 全 filtered）。
+  run_qa quota-mem bash -c '
+    tests="$(cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test native_quota_backends -- --list)"
+    count="$(printf "%s\n" "$tests" | grep -c "^mem::quota_.*: test$" || true)"
+    [ "$count" -ge 5 ] || { echo "expected at least five mem quota contracts, found $count" >&2; exit 1; }
+    cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test native_quota_backends mem::quota_ -- --test-threads=1
+  '
   run_qa language-tests cargo make ci-lang-test-mem
   run_qa workspace-tests cargo make ci-workspace-test
   # 测试二进制 95% 是调试信息（实证 234M→11M）：rc=0 落盘后全部 strip，
@@ -505,17 +517,20 @@ if [ ! -f "$WORKDIR/perf.done" ]; then
       fi
     fi
     chmod +x "$OLDBIN" 2>/dev/null || true
-    if [ ! -x "$OLDBIN" ]; then
-      log "警告：旧版生产二进制不可得——只有候选单侧数据"
-    fi
-    tikv_start >>"$QA/tikv-cluster.log" 2>&1 || die "perf tikv 启动失败"
+    [ -x "$OLDBIN" ] || die "旧版生产二进制不可得——无法形成前后对照"
+    # bench 使用固定 bench namespace；两侧必须各自面对全新 TiKV，否则第二侧
+    # 在 DEFINE NAMESPACE 处撞第一侧残留，得到的是假对照。
+    tikv_start >>"$QA/tikv-cluster.log" 2>&1 || die "perf 候选侧 tikv 启动失败"
     rc=0
     python3 "$SRC/scripts/native-quota/provisioning_bench.py" "$NEWBIN" "$TEMPLATE_DIR" "$WORKDIR/perf-new.json" >"$QA/perf-new.log" 2>&1 || rc=$?
-    if [ -x "$OLDBIN" ]; then
-      python3 "$SRC/scripts/native-quota/provisioning_bench.py" "$OLDBIN" "$TEMPLATE_DIR" "$WORKDIR/perf-old.json" >>"$QA/perf-new.log" 2>&1 || rc=$?
-    fi
     tikv_stop >>"$QA/tikv-cluster.log" 2>&1 || true
+    if [ "$rc" = 0 ]; then
+      tikv_start >>"$QA/tikv-cluster.log" 2>&1 || die "perf 旧版侧 tikv 启动失败"
+      python3 "$SRC/scripts/native-quota/provisioning_bench.py" "$OLDBIN" "$TEMPLATE_DIR" "$WORKDIR/perf-old.json" >"$QA/perf-old.log" 2>&1 || rc=$?
+      tikv_stop >>"$QA/tikv-cluster.log" 2>&1 || true
+    fi
     echo "$rc" > "$QA/perf-bench.rc"
+    [ "$rc" = 0 ] || die "perf 对照测量失败 rc=$rc"
     python3 - "$WORKDIR/perf-new.json" "$WORKDIR/perf-old.json" "$ARTIFACTS/perf-provisioning.json" <<'PYPERF'
 import json, sys
 out = {"status": "measured", "note": "x86 对照，非 arm64；信息性记录，非门禁"}
@@ -626,15 +641,32 @@ for platform in amd64 arm64; do
     cp "$ARTIFACTS/surreal-native-quota.linux-$platform/surreal" "$ARTIFACTS/surreal-native-quota.linux-$platform.bin"
   fi
 done
-# SHA256SUMS：归档、裸二进制、receipt 全记录
-( cd "$ARTIFACTS" && sha256sum native-quota-image.oci.tar surreal-native-quota.linux-*.tgz surreal-native-quota.linux-*.bin native-quota-release-candidate.json 2>/dev/null ) \
-  | sed 's| \*/|  |' > "$ARTIFACTS/SHA256SUMS" || true
-
 # QA 日志打包
-( cd "$QA" && tar -zcf "$ARTIFACTS/qa-logs.tar.gz" . ) 2>/dev/null || true
+cd "$QA" && tar -zcf "$ARTIFACTS/qa-logs.tar.gz" . && cd - >/dev/null
 
 echo "{\"git_sha\": \"$GIT_SHA\", \"storage_backend\": \"tikv\", \"toolchain\": \"$(cd "$SRC" && rustc --version 2>/dev/null || echo unknown)\", \"image_digest\": \"$IMAGE_DIGEST\"}" \
   > "$ARTIFACTS/build-identity.json"
+
+# SHA256SUMS：覆盖除自身外的全部 Release 资产；dot 闸①要求每个下载物都能核摘要。
+( cd "$ARTIFACTS" && sha256sum \
+  arm64-contract-tests.tar.gz \
+  build-identity.json \
+  EVIDENCE-LEVELS.md \
+  image-signature-verification.json \
+  native-quota-capabilities.json \
+  native-quota-image.oci.tar \
+  native-quota-image.provenance.intoto.jsonl \
+  native-quota-image.spdx.json \
+  native-quota-image.vulnerabilities.json \
+  native-quota-release-candidate.json \
+  perf-provisioning.json \
+  qa-logs.tar.gz \
+  surreal-native-quota.linux-amd64.bin \
+  surreal-native-quota.linux-amd64.tgz \
+  surreal-native-quota.linux-amd64.txt \
+  surreal-native-quota.linux-arm64.bin \
+  surreal-native-quota.linux-arm64.tgz \
+  surreal-native-quota.linux-arm64.txt ) > "$ARTIFACTS/SHA256SUMS"
 
 log "阶段 8: 资产清单："
 ls -la "$ARTIFACTS"
