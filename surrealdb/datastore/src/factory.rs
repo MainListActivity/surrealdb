@@ -557,6 +557,7 @@ impl TransactionFactory {
 			config: Arc::clone(&self.config),
 			feature: Arc::clone(&self.feature),
 			read_only: Arc::clone(&self.read_only),
+			draining: Arc::default(),
 			fallbacks: Arc::clone(&self.fallbacks),
 		}
 	}
