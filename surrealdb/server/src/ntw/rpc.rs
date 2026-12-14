@@ -1,7 +1,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, RawQuery, State};
 use axum::response::IntoResponse;
 use axum::routing::options;
 use axum::{Extension, Router};
@@ -47,6 +47,7 @@ async fn get_handler(
 	cookie_policy: Option<Extension<super::auth::CookiePolicy>>,
 	State(rpc_state): State<Arc<RpcState>>,
 	headers: HeaderMap,
+	RawQuery(query): RawQuery,
 ) -> Result<impl IntoResponse, impl IntoResponse> {
 	// Get the datastore reference
 	let db = &state.datastore;
@@ -141,7 +142,17 @@ async fn get_handler(
 			// Handle WebSocket upgrade failures with appropriate logging
 			|err| warn!("Failed to upgrade WebSocket connection: {err}"),
 			move |socket| {
-				handle_socket(Arc::clone(&state.datastore), rpc_state, socket, session, id)
+				let live_event_ids = query
+					.as_deref()
+					.is_some_and(|query| query.split('&').any(|item| item == "live_event_ids=1"));
+				handle_socket(
+					Arc::clone(&state.datastore),
+					rpc_state,
+					socket,
+					session,
+					id,
+					live_event_ids,
+				)
 			},
 		))
 }
@@ -152,6 +163,7 @@ async fn handle_socket(
 	ws: RpcSocket,
 	session: Session,
 	id: Uuid,
+	live_event_ids: bool,
 ) {
 	// Check if there is a WebSocket protocol specified
 	let format = match ws.protocol().and_then(|h| h.to_str().ok()) {
@@ -161,7 +173,7 @@ async fn handle_socket(
 		_ => Format::Json,
 	};
 	// Serve the socket connection requests
-	Websocket::serve(id, ws, format, session, datastore, state).await;
+	Websocket::serve(id, ws, format, session, datastore, state, live_event_ids).await;
 }
 
 async fn post_handler(

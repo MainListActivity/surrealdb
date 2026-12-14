@@ -46,6 +46,7 @@ pub struct TransactionFactory {
 	/// once: the store is read-only exactly when the cell is set, so that [`Self::transaction`]
 	/// refuses to open a write transaction. See [`Self::bookkeeping`].
 	read_only: Arc<OnceLock<String>>,
+	draining: Arc<std::sync::atomic::AtomicBool>,
 	/// The window the rate-limited fall-back policy counts in.
 	fallbacks: Arc<std::sync::Mutex<(Instant, u32)>>,
 }
@@ -82,6 +83,7 @@ impl TransactionFactory {
 			config,
 			feature: Arc::new(FeatureLevelCell::unsettled()),
 			read_only: Arc::new(OnceLock::new()),
+			draining: Arc::default(),
 			fallbacks: Arc::new(std::sync::Mutex::new((Instant::now(), 0))),
 		}
 	}
@@ -98,6 +100,15 @@ impl TransactionFactory {
 	/// Whether the store is open read-only. See [`Self::set_read_only`].
 	pub fn is_read_only(&self) -> bool {
 		self.read_only.get().is_some()
+	}
+
+	/// Controls admission without interrupting existing transactions.
+	pub fn set_draining(&self, draining: bool) {
+		self.draining.store(draining, std::sync::atomic::Ordering::Release);
+	}
+
+	pub fn is_draining(&self) -> bool {
+		self.draining.load(std::sync::atomic::Ordering::Acquire)
 	}
 
 	/// Replace the feature level cell, so that every transaction opened afterwards, and every
@@ -546,6 +557,7 @@ impl TransactionFactory {
 			config: Arc::clone(&self.config),
 			feature: Arc::clone(&self.feature),
 			read_only: Arc::clone(&self.read_only),
+			draining: Arc::default(),
 			fallbacks: Arc::clone(&self.fallbacks),
 		}
 	}

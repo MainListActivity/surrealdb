@@ -18,6 +18,9 @@ pub enum Error {
 	#[error("The server is still starting up and is not ready to serve requests")]
 	NotReady,
 
+	#[error("The server is draining")]
+	Draining,
+
 	#[error("The request body contains invalid data")]
 	Request,
 
@@ -138,6 +141,12 @@ impl IntoResponse for Error {
 					description: Some("The server is still starting up and cannot serve this request yet. Retry once the instance is ready.".to_string()),
 					information: Some(self.to_string()),
 				}.into_response(),
+			Error::Draining => ErrorMessage {
+				code: StatusCode::SERVICE_UNAVAILABLE,
+				details: Some("Service unavailable".to_string()),
+				description: None,
+				information: Some(self.to_string()),
+			}.into_response(),
 			Error::TooManyRequests(retry_after_secs) => {
 				let mut response = ErrorMessage {
 					code: StatusCode::TOO_MANY_REQUESTS,

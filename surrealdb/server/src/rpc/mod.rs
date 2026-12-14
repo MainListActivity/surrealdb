@@ -52,6 +52,7 @@ pub struct LiveQueryEntry {
 type LiveQueries = RwLock<HashMap<Uuid, LiveQueryEntry>>;
 
 pub struct RpcState {
+	pub(crate) peer_receipts: tokio::sync::Mutex<crate::live_peer::Receipts>,
 	/// Stores the currently connected WebSockets
 	pub web_sockets: WebSockets,
 	/// Stores the currently initiated LIVE queries
@@ -94,6 +95,7 @@ impl RpcState {
 		durable_session_ttl: Duration,
 	) -> Self {
 		Self {
+			peer_receipts: Default::default(),
 			web_sockets: RwLock::new(HashMap::new()),
 			live_queries: RwLock::new(HashMap::new()),
 			http: Arc::new(crate::rpc::http::Http::new(
@@ -119,7 +121,7 @@ impl RpcState {
 /// An [`Action::Killed`] notification also ends the registration it names: this is the only
 /// signal that carries the id of a subscription the datastore has ended, so nothing else can
 /// drop the entry.
-pub async fn dispatch_live_notification(notification: Notification, state: Arc<RpcState>) {
+pub async fn dispatch_live_notification(mut notification: Notification, state: Arc<RpcState>) {
 	#[cfg(feature = "graphql")]
 	if state.notification_router.has_subscribers() {
 		state.notification_router.dispatch(&notification);
@@ -161,6 +163,15 @@ pub async fn dispatch_live_notification(notification: Notification, state: Arc<R
 		// registered without an explicit session_id it resolves to `rpc.id`, which is an
 		// internal connection identifier the client never supplied.
 		let wire_session_id = (entry.session_id != rpc.id).then_some(entry.session_id);
+		if rpc.live_event_ids
+			&& let Some(event_id) = notification.event_id
+		{
+			use surrealdb_types::{Array, Value};
+			notification.result = Value::Array(Array::from(vec![
+				Value::String(event_id.to_string()),
+				notification.result,
+			]));
+		}
 		let message = DbResponse::success(None, wire_session_id, DbResult::Live(notification));
 		// Delivery never waits: see [`Websocket::deliver_notification`]. That is what bounds the
 		// in-flight set this function is spawned into -- every call returns without parking, so

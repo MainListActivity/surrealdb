@@ -27,6 +27,7 @@ mod dbs;
 mod env;
 #[cfg(feature = "graphql")]
 mod graphql;
+mod live_peer;
 /// Make `ntw` public so embedders can access RouterFactory and related networking definitions
 /// when running SurrealDB as a library.
 pub mod ntw;

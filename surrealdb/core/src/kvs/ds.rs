@@ -2115,15 +2115,6 @@ impl Datastore {
 		}
 	}
 
-	/// Create a test-only datastore facade that shares the same durable KV engine
-	/// while resetting process-local state.
-	///
-	/// This lets unit tests model two SurrealDB compute nodes connected to the
-	/// same storage backend without starting an external service. The cloned
-	/// facade deliberately reuses the transaction factory, but gets its own node
-	/// id, index builder, index stores, datastore cache, sequences, and other
-	/// process-local caches. Tests that exercise cluster liveness should call
-	/// [`Self::insert_node`] for both the original datastore and the fork.
 	/// The write-count tracker a write quiescence drains on, for test harnesses
 	/// holding a drain open deterministically through
 	/// [`surrealdb_datastore::triggers::LiveWrites::hold_commit_for_test`].
@@ -2133,6 +2124,15 @@ impl Datastore {
 		self.transaction_factory.live_writes()
 	}
 
+	/// Create a test-only datastore facade that shares the same durable KV engine
+	/// while resetting process-local state.
+	///
+	/// This lets unit tests model two SurrealDB compute nodes connected to the
+	/// same storage backend without starting an external service. The cloned
+	/// facade deliberately reuses the transaction factory, but gets its own node
+	/// id, index builder, index stores, datastore cache, sequences, and other
+	/// process-local caches. Tests that exercise cluster liveness should call
+	/// [`Self::insert_node`] for both the original datastore and the fork.
 	#[cfg(any(test, feature = "test-hooks"))]
 	#[doc(hidden)]
 	pub fn fork_for_test_with_node_id(&self, id: Uuid) -> Self {
@@ -2554,6 +2554,20 @@ impl Datastore {
 
 	pub fn id(&self) -> Uuid {
 		self.id
+	}
+
+	/// Controls local admission without stopping the datastore or its notification tasks.
+	pub fn set_draining(&self, draining: bool) {
+		self.transaction_factory.set_draining(draining);
+	}
+
+	pub fn is_draining(&self) -> bool {
+		self.transaction_factory.is_draining()
+	}
+
+	/// Number of locally queued or active LIVE deliveries.
+	pub fn pending_live_deliveries(&self) -> usize {
+		self.live_query_broker.as_ref().map_or(0, |broker| broker.pending())
 	}
 
 	/// Does the datastore allow excecuting an RPC method?

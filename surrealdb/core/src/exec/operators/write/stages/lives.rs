@@ -93,6 +93,7 @@ pub(crate) enum Notify {
 /// the row across an await.
 #[derive(Clone)]
 pub(crate) struct Images {
+	pub(crate) event_id: Option<uuid::Uuid>,
 	/// The record before the write.
 	pub(crate) initial: Arc<Value>,
 	/// The record after it, which a delete has already blanked.
@@ -179,6 +180,7 @@ pub(crate) fn envelope(
 	rid: &RecordId,
 	action: PublicAction,
 	result: Value,
+	event_id: Option<uuid::Uuid>,
 ) -> Notify {
 	macro_rules! skip {
 		($reason:expr, $err:expr) => {{
@@ -211,13 +213,10 @@ pub(crate) fn envelope(
 		Ok(value) => value,
 		Err(err) => skip!("the result has no wire representation", err),
 	};
-	Notify::Deliver(PublicNotification::new(
-		subscription.id.into(),
-		session_id,
-		action,
-		record,
-		result,
-	))
+	let mut notification =
+		PublicNotification::new(subscription.id.into(), session_id, action, record, result);
+	notification.event_id = event_id.map(Into::into);
+	Notify::Deliver(notification)
 }
 
 /// The context a subscription's work runs in, before its principal is applied.

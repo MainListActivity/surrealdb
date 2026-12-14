@@ -3,6 +3,7 @@ mod auth;
 pub mod bucket;
 pub mod capabilities;
 pub mod client_ip;
+mod drain;
 pub mod error;
 pub mod export;
 #[cfg(feature = "gql")]
@@ -178,6 +179,8 @@ pub fn community_router(exclude: &[&str]) -> Router<Arc<RpcState>> {
 		.route("/", get(|| async { Redirect::temporary(cnf::APP_ENDPOINT) }))
 		.route("/status", get(|| async {}))
 		.merge(capabilities::router())
+		.merge(drain::router())
+		.merge(crate::live_peer::router())
 		.merge(health::router());
 	if !exclude.contains(&"/ready") {
 		router = router.merge(ready::router());
@@ -478,6 +481,7 @@ impl SurrealRouter {
 			header::PROXY_AUTHORIZATION,
 			header::COOKIE,
 			header::SET_COOKIE,
+			http::HeaderName::from_static(crate::live_peer::SECRET_HEADER),
 		]);
 
 		// Build the middleware to our service.
@@ -575,6 +579,7 @@ impl SurrealRouter {
 			// ahead of auth so gated requests short-circuit before authentication
 			// touches the (still-initialising) datastore.
 			.layer(middleware::from_fn_with_state(gate, ready::readiness_gate))
+			.layer(middleware::from_fn_with_state(Arc::clone(&ds), drain::admission))
 			// Apply CORS headers to relevant responses. Sits ahead of the rate
 			// limiter and the auth layer so the responses they emit — 429s
 			// with Retry-After in particular — carry CORS headers that

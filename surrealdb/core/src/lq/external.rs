@@ -27,6 +27,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 pub use surrealdb_catalog::{DatabaseId, NamespaceId, NodeLiveQuery, SubscriptionDefinition};
 pub use surrealdb_datastore::values::changefeed::ChangeSet;
 pub use surrealdb_datastore::values::live_query::LiveAction;
@@ -42,7 +43,7 @@ use crate::exec::operators::write::stages::lives::{Images, Notify};
 use crate::expr::Param;
 use crate::expr::visit::{Visit, Visitor};
 use crate::key::schema::{NodeLiveQueryKey, NodeLiveQueryPrefix, RecordKey, RecordPrefix};
-use crate::key::{KVKeyDecode, KVValue, RawRange};
+use crate::key::{KVKey, KVKeyDecode, KVValue, RawRange};
 use crate::kvs::{Datastore, Direction, LayoutSet, NORMAL_BATCH_SIZE, Transaction};
 use crate::lq::subscriber::{into_error, table_write_ctx};
 use crate::val::Value;
@@ -169,6 +170,59 @@ pub struct RecordChange {
 	pub after: Option<Vec<u8>>,
 }
 
+/// The wire envelope for a committed record change sent to one subscription owner.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PeerLiveChange {
+	pub id: Uuid,
+	#[serde(default)]
+	event_id: Option<Uuid>,
+	pub target: Uuid,
+	pub subscriptions: Vec<Uuid>,
+	key: Vec<u8>,
+	before: Option<Vec<u8>>,
+	after: Option<Vec<u8>>,
+}
+
+impl PeerLiveChange {
+	pub(crate) fn new(
+		target: Uuid,
+		subscriptions: Vec<Uuid>,
+		ns: NamespaceId,
+		db: DatabaseId,
+		rid: &RecordId,
+		images: &Images,
+	) -> Result<Self> {
+		let encode = |data: &Value| {
+			Record {
+				metadata: None,
+				data: data.clone(),
+			}
+			.kv_encode_value()
+		};
+		Ok(Self {
+			id: Uuid::new_v4(),
+			event_id: images.event_id,
+			target,
+			subscriptions,
+			key: RecordKey {
+				ns,
+				db,
+				tb: Cow::Borrowed(&rid.table),
+				id: Cow::Borrowed(&rid.key),
+			}
+			.encode_key()?
+			.as_slice()
+			.to_vec(),
+			before: (images.action != Action::Create)
+				.then(|| encode(&images.initial))
+				.transpose()?,
+			after: (images.action != Action::Delete)
+				.then(|| encode(&images.current))
+				.transpose()?,
+		})
+	}
+}
+
 impl RecordChange {
 	/// The change a write to `key` made, or `None` when `key` is not a record key.
 	pub fn from_key(
@@ -230,6 +284,38 @@ pub struct TableSubscription {
 }
 
 impl Datastore {
+	/// Evaluate a peer's committed change using only subscriptions owned by this node.
+	pub async fn peer_live_notifications(&self, peer: PeerLiveChange) -> Result<Vec<Notification>> {
+		anyhow::ensure!(peer.target == self.id(), "LIVE peer target does not match this node");
+		let action = match (&peer.before, &peer.after) {
+			(None, Some(_)) => LiveAction::Create,
+			(Some(_), Some(_)) => LiveAction::Update,
+			(Some(_), None) => LiveAction::Delete,
+			(None, None) => bail!("LIVE peer change has no record images"),
+		};
+		let change = RecordChange::from_key(&peer.key, action, peer.before, peer.after)
+			.ok_or_else(|| anyhow::anyhow!("LIVE peer change has an invalid record key"))?;
+		let at = Arc::new(self.transaction(crate::kvs::TransactionType::Read).await?);
+		let outcome = async {
+			let mut subscriptions =
+				self.table_subscriptions(change.ns, change.db, &change.tb, &at).await?;
+			subscriptions.retain(|subscription| {
+				subscription.node == peer.target && peer.subscriptions.contains(&subscription.id)
+			});
+			if subscriptions.is_empty() {
+				return Ok(Vec::new());
+			}
+			let mut events = self.live_notifications(&subscriptions, &change, &at).await?;
+			for event in &mut events {
+				event.event_id = peer.event_id.map(Into::into);
+			}
+			Ok(events)
+		}
+		.await;
+		let _ = at.cancel().await;
+		outcome
+	}
+
 	/// The subscriptions registered by `node`, as read in `at`.
 	///
 	/// A host rebuilds the subscriptions of its node from these after it loses its memory. A
@@ -341,6 +427,7 @@ impl Datastore {
 			table_write_ctx(self, Arc::clone(at), &ns_name, &db_name, &change.tb, None).await?;
 		let rid = change.record_id();
 		let images = Images {
+			event_id: None,
 			initial: Arc::new(before.map_or(Value::None, |r| r.data)),
 			current: Arc::new(after.map_or(Value::None, |r| r.data)),
 			action,

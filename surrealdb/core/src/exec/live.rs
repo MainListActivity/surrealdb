@@ -179,6 +179,9 @@ pub(crate) async fn live_register(
 	opt: &Options,
 	arrived: Option<vm_live::Arrived>,
 ) -> Result<Value> {
+	if ctx.try_get_transaction_factory().is_ok_and(|factory| factory.is_draining()) {
+		bail!(ExecError::Thrown("The node is draining and cannot register LIVE queries".into()));
+	}
 	// Get the Node ID
 	let nid = ctx.node_id();
 	// Get the id
