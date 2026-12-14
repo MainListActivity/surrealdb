@@ -77,6 +77,9 @@ fn parse_required_capabilities(value: Option<&str>) -> Vec<String> {
 /// no cluster membership row, or when the heartbeat is stale, and
 /// `Err(InvalidStorage)` if the heartbeat cannot be read.
 pub async fn community_readiness(state: &AppState) -> Result<(), NetError> {
+	if state.datastore.is_draining() {
+		return Err(NetError::Draining);
+	}
 	// Not ready until the deferred startup work has completed.
 	if !state.readiness.ready.load(Ordering::SeqCst) {
 		return Err(NetError::NotReady);

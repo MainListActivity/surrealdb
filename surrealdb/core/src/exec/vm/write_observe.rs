@@ -278,10 +278,32 @@ async fn lives(action: Action, state: &mut State) -> FlowResult<()> {
 	}
 	#[cfg(test)]
 	LIVES_RUN.with(|runs| runs.set(runs.get() + 1));
+	let node = ctx.exec().root().ctx.node_id();
+	let mut peers = std::collections::BTreeMap::<_, Vec<_>>::new();
 	for at in 0..ctx.lives.len() {
+		let subscription = &ctx.lives[at];
+		if broker.forwards_record_changes() && subscription.node != node {
+			peers.entry(subscription.node).or_default().push(subscription.id);
+			continue;
+		}
 		let notified = Box::pin(notify_at(&ctx, at, &rid, &images)).await?;
 		if let Notify::Deliver(notification) = notified {
 			deliver(&broker, &ctx, &ctx.lives[at], notification).await?;
+		}
+	}
+	for (target, subscriptions) in peers {
+		match crate::lq::external::PeerLiveChange::new(
+			target,
+			subscriptions,
+			ctx.ns.namespace_id,
+			ctx.db.database_id,
+			&rid,
+			&images,
+		) {
+			Ok(change) => {
+				broker.send(crate::dbs::RoutedNotification::peer_change(target, change)).await
+			}
+			Err(_) => tracing::warn!("Could not encode committed LIVE peer change"),
 		}
 	}
 	Ok(())

@@ -1275,7 +1275,15 @@ impl RpcProtocol for Websocket {
 
 	/// The version information for this RPC context
 	fn version_data(&self) -> DbResult {
-		let value = Value::String(format!("{PKG_NAME}-{}", *PKG_VERSION));
+		let mut version = format!("{PKG_NAME}-{}", *PKG_VERSION);
+		if self.datastore.is_draining() {
+			version.push_str(if version.contains('+') {
+				".draining"
+			} else {
+				"+draining"
+			});
+		}
+		let value = Value::String(version);
 		DbResult::Other(value)
 	}
 

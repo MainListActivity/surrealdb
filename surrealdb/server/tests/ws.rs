@@ -467,6 +467,78 @@ fn an_unknown_method_answers_with_method_not_found() {
 	});
 }
 
+#[test]
+fn drain_refuses_new_admission_but_preserves_existing_live_delivery() {
+	with_big_stack(|| async {
+		let server = TestServer::start().await;
+		let mut client = server.connect().await;
+		let http = reqwest::Client::new();
+		let url = format!("http://{}", server.address);
+		let drain = format!("{url}/_internal/drain");
+		let active = client
+			.request(serde_json::json!({
+				"id": "live",
+				"method": "query",
+				"params": ["DEFINE TABLE draining_demo; LIVE SELECT * FROM draining_demo;"],
+			}))
+			.await;
+		assert_eq!(active["result"][1]["status"], "OK", "{active}");
+
+		let denied = http.post(&drain).send().await.expect("anonymous drain response");
+		assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+		let started =
+			http.post(&drain).basic_auth(USER, Some(PASS)).send().await.expect("start drain");
+		assert_eq!(started.status(), reqwest::StatusCode::OK);
+		for path in ["/ready", "/health"] {
+			let probe = http.get(format!("{url}{path}")).send().await.expect("draining probe");
+			assert_eq!(probe.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE, "{path}");
+		}
+		let listening = http.get(format!("{url}/status")).send().await.expect("liveness");
+		assert_eq!(listening.status(), reqwest::StatusCode::OK);
+		assert!(matches!(
+			connect_async(format!("ws://{}/rpc", server.address)).await,
+			Err(tokio_tungstenite::tungstenite::Error::Http(response))
+				if response.status() == 503
+		));
+		let version =
+			client.request(serde_json::json!({ "id": "version", "method": "version" })).await;
+		assert!(version["result"].as_str().expect("version").ends_with("draining"));
+		let rejected = client
+			.request(serde_json::json!({
+				"id": "rejected",
+				"method": "query",
+				"params": ["LIVE SELECT * FROM draining_demo;"],
+			}))
+			.await;
+		assert_eq!(rejected["result"][0]["status"], "ERR", "{rejected}");
+		client
+			.send(serde_json::json!({
+				"id": "write",
+				"method": "query",
+				"params": ["CREATE draining_demo:one;"],
+			}))
+			.await;
+		let mut wrote = false;
+		let mut notified = false;
+		for _ in 0..2 {
+			let msg = client.recv().await;
+			if msg["id"] == "write" {
+				wrote = msg["result"][0]["status"] == "OK";
+			} else {
+				notified = msg["result"]["action"] == "CREATE";
+			}
+		}
+		assert!(wrote && notified);
+		let resumed =
+			http.delete(&drain).basic_auth(USER, Some(PASS)).send().await.expect("cancel drain");
+		assert_eq!(resumed.status(), reqwest::StatusCode::OK);
+		let mut restored = server.connect().await;
+		let version =
+			restored.request(serde_json::json!({ "id": "version", "method": "version" })).await;
+		assert!(!version["result"].as_str().expect("version").ends_with("draining"));
+	});
+}
+
 /// An ordinary buffered `query` and live notifications keep flowing while a
 /// stream occupies the connection: frames interleave rather than block.
 #[test]

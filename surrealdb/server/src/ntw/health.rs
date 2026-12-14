@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::routing::get;
@@ -7,10 +8,11 @@ use surrealdb_rpc::capabilities::RouteTarget;
 use super::AppState;
 use crate::ntw::error::Error as NetError;
 
-/// The `/health` route: the Kubernetes liveness signal.
+/// The `/health` route: the traffic admission and backend health signal.
 ///
 /// Returns `200` while the instance can serve. Fails when either:
 ///
+/// - the instance is still starting or no longer admits new traffic (`503`);
 /// - the memory guard has been engaged without a break for at least
 ///   `SURREAL_MEMORY_THRESHOLD_UNHEALTHY_AFTER` (`503`; see [`crate::ntw::memory_guard`]). While
 ///   engaged the guard refuses every RPC request, and memory held by caches is not released, so
@@ -29,6 +31,12 @@ where
 async fn handler(Extension(state): Extension<AppState>) -> Result<(), NetError> {
 	// Get the datastore reference
 	let db = &state.datastore;
+	if db.is_draining() {
+		return Err(NetError::Draining);
+	}
+	if !state.readiness.ready.load(Ordering::SeqCst) {
+		return Err(NetError::NotReady);
+	}
 	// Check if capabilities allow querying the requested HTTP route
 	if !db.allows_http_route(&RouteTarget::Health) {
 		warn!("Capabilities denied HTTP route request attempt, target: '{}'", &RouteTarget::Health);

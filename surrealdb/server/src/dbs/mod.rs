@@ -1072,9 +1072,14 @@ pub async fn init<C: TransactionBuilderFactory>(
 		.with_transaction_timeout(transaction_timeout)
 		.with_auth(!unauthenticated)
 		.with_capabilities(capabilities)
-		.with_notify(send)
+		.with_notify(send.clone())
 		.with_shutdown_cancel(canceller.clone())
 		.with_observer(observer);
+	let builder = if let Some((endpoint, broker)) = crate::live_peer::configure(&opt.path, send)? {
+		builder.with_live_peer_endpoint(endpoint).with_live_query_broker(broker)
+	} else {
+		builder
+	};
 
 	#[cfg(storage)]
 	let builder = builder.with_temporary_directory(temporary_directory);

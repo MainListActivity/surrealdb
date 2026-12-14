@@ -52,6 +52,7 @@ pub struct LiveQueryEntry {
 type LiveQueries = RwLock<HashMap<Uuid, LiveQueryEntry>>;
 
 pub struct RpcState {
+	pub(crate) peer_receipts: tokio::sync::Mutex<crate::live_peer::Receipts>,
 	/// Stores the currently connected WebSockets
 	pub web_sockets: WebSockets,
 	/// Stores the currently initiated LIVE queries
@@ -94,6 +95,7 @@ impl RpcState {
 		durable_session_ttl: Duration,
 	) -> Self {
 		Self {
+			peer_receipts: Default::default(),
 			web_sockets: RwLock::new(HashMap::new()),
 			live_queries: RwLock::new(HashMap::new()),
 			http: Arc::new(crate::rpc::http::Http::new(

@@ -3,6 +3,7 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use async_channel::Sender;
@@ -19,7 +20,14 @@ use surrealdb_types::Notification;
 #[derive(Clone, Debug)]
 pub struct RoutedNotification {
 	target_node: uuid::Uuid,
-	notification: Notification,
+	payload: LiveDelivery,
+}
+
+/// A local notification or a record change to evaluate on its subscription owner.
+#[derive(Clone, Debug)]
+pub enum LiveDelivery {
+	Notification(Notification),
+	PeerChange(crate::lq::external::PeerLiveChange),
 }
 
 impl RoutedNotification {
@@ -27,7 +35,17 @@ impl RoutedNotification {
 	pub(crate) fn new(target_node: uuid::Uuid, notification: Notification) -> Self {
 		Self {
 			target_node,
-			notification,
+			payload: LiveDelivery::Notification(notification),
+		}
+	}
+
+	pub(crate) fn peer_change(
+		target_node: uuid::Uuid,
+		change: crate::lq::external::PeerLiveChange,
+	) -> Self {
+		Self {
+			target_node,
+			payload: LiveDelivery::PeerChange(change),
 		}
 	}
 
@@ -40,9 +58,20 @@ impl RoutedNotification {
 		*self.target_node.as_bytes()
 	}
 
-	/// Consumes the routed item and returns the notification payload.
+	/// Consumes the routed item and returns the delivery payload.
+	pub fn into_payload(self) -> LiveDelivery {
+		self.payload
+	}
+
+	/// Returns the notification for a broker that did not opt in to raw changes.
+	///
+	/// # Panics
+	/// Panics for a raw peer change. Brokers that opt in use `into_payload`.
 	pub fn into_notification(self) -> Notification {
-		self.notification
+		match self.payload {
+			LiveDelivery::Notification(notification) => notification,
+			LiveDelivery::PeerChange(_) => panic!("raw LIVE peer change is not a notification"),
+		}
 	}
 }
 
@@ -83,6 +112,11 @@ pub struct BrokerRoutingContext {
 /// Implementations are best-effort. Delivery failures must not change the result of the write
 /// transaction that produced the notification.
 pub trait MessageBroker: Send + Sync + Debug {
+	/// Whether to send raw record changes for permission evaluation on peers.
+	fn forwards_record_changes(&self) -> bool {
+		false
+	}
+
 	/// Fast-path filter: should the document layer bother emitting a notification for a
 	/// subscription owned by `target_node` from a node identified by `node_id`?
 	///
@@ -121,7 +155,9 @@ impl MessageBroker for LocalMessageBroker {
 
 	fn send(&self, item: RoutedNotification) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
 		Box::pin(async move {
-			let _ = self.0.send(item.into_notification()).await;
+			if let LiveDelivery::Notification(notification) = item.into_payload() {
+				let _ = self.0.send(notification).await;
+			}
 		})
 	}
 }
@@ -142,17 +178,34 @@ impl MessageBroker for LocalMessageBroker {
 #[derive(Debug)]
 pub(crate) struct OrderedBroker {
 	broker: Arc<dyn MessageBroker>,
+	pending: Arc<AtomicUsize>,
 	/// Each node's queue, once a notification for that node has started it. A
 	/// task dropped with the runtime it ran on leaves its queue closed, and the
 	/// next notification for that node starts another on the runtime queueing
 	/// it.
-	queues: RwLock<HashMap<[u8; 16], Sender<RoutedNotification>>>,
+	queues: RwLock<HashMap<[u8; 16], Sender<QueuedDelivery>>>,
+}
+
+#[derive(Debug)]
+struct QueuedDelivery {
+	item: RoutedNotification,
+	pending: DeliveryGuard,
+}
+
+#[derive(Debug)]
+struct DeliveryGuard(Arc<AtomicUsize>);
+
+impl Drop for DeliveryGuard {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::Release);
+	}
 }
 
 impl OrderedBroker {
 	pub(crate) fn new(broker: Arc<dyn MessageBroker>) -> Arc<Self> {
 		Arc::new(Self {
 			broker,
+			pending: Arc::new(AtomicUsize::new(0)),
 			queues: RwLock::new(HashMap::new()),
 		})
 	}
@@ -162,6 +215,11 @@ impl OrderedBroker {
 	/// take.
 	pub(crate) fn enqueue(&self, item: RoutedNotification) {
 		let node = item.target_node_bytes();
+		self.pending.fetch_add(1, Ordering::AcqRel);
+		let item = QueuedDelivery {
+			item,
+			pending: DeliveryGuard(Arc::clone(&self.pending)),
+		};
 		let Some(item) = Self::try_enqueue(&self.queues.read(), node, item) else {
 			return;
 		};
@@ -173,8 +231,13 @@ impl OrderedBroker {
 		let (sender, receiver) = async_channel::unbounded();
 		let broker = Arc::clone(&self.broker);
 		common::rt::spawn_detached(async move {
-			while let Ok(item) = receiver.recv().await {
+			while let Ok(QueuedDelivery {
+				item,
+				pending,
+			}) = receiver.recv().await
+			{
 				broker.send(item).await;
+				drop(pending);
 			}
 		});
 		// The receiver is held by the task just started, so the queue is open.
@@ -184,18 +247,26 @@ impl OrderedBroker {
 
 	/// Queue `item` on `node`'s open queue, or hand it back when there is none.
 	fn try_enqueue(
-		queues: &HashMap<[u8; 16], Sender<RoutedNotification>>,
+		queues: &HashMap<[u8; 16], Sender<QueuedDelivery>>,
 		node: [u8; 16],
-		item: RoutedNotification,
-	) -> Option<RoutedNotification> {
+		item: QueuedDelivery,
+	) -> Option<QueuedDelivery> {
 		match queues.get(&node) {
 			Some(queue) => queue.try_send(item).err().map(|closed| closed.into_inner()),
 			None => Some(item),
 		}
 	}
+
+	pub(crate) fn pending(&self) -> usize {
+		self.pending.load(Ordering::Acquire)
+	}
 }
 
 impl MessageBroker for OrderedBroker {
+	fn forwards_record_changes(&self) -> bool {
+		self.broker.forwards_record_changes()
+	}
+
 	fn should_emit(&self, node_id: [u8; 16], target_node: [u8; 16]) -> Result<bool> {
 		self.broker.should_emit(node_id, target_node)
 	}
@@ -269,6 +340,10 @@ impl DefaultBroker {
 	}
 }
 impl MessageBroker for DefaultBroker {
+	fn forwards_record_changes(&self) -> bool {
+		self.delivery.forwards_record_changes()
+	}
+
 	fn should_emit(&self, node_id: [u8; 16], target_node: [u8; 16]) -> Result<bool> {
 		self.delivery.should_emit(node_id, target_node)
 	}

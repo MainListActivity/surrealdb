@@ -140,6 +140,9 @@ impl LiveRecheck {
 		let Some(epoch) = txn.live_write_epoch() else {
 			return false;
 		};
+		if ctx.exec().ctx().broker().is_some_and(|broker| broker.forwards_record_changes()) {
+			return true;
+		}
 		txn.live_registrations().any_candidate(
 			ctx.ns.namespace_id,
 			ctx.db.database_id,
@@ -302,14 +305,15 @@ pub(crate) fn spawn(handle: RecheckHandle, delivery: Arc<dyn MessageBroker>) {
 	// nothing was missed, spawns nothing. Dropping the handle releases the
 	// tables' pins and contexts.
 	let missed = missed(recheck, &triggers);
-	if missed.iter().all(Vec::is_empty) {
+	let peer_forwarding = delivery.forwards_record_changes();
+	if !peer_forwarding && missed.iter().all(Vec::is_empty) {
 		return;
 	}
 	let tables = std::mem::take(&mut *recheck.tables.lock());
 	let owed: Vec<(TableWrites, Vec<Uuid>)> = tables
 		.into_iter()
 		.zip(missed)
-		.filter(|(_, missed)| !missed.is_empty())
+		.filter(|(_, missed)| peer_forwarding || !missed.is_empty())
 		.map(|(table, missed)| {
 			let detached = TableCtx::Detached(table.ctx.detached());
 			(
@@ -395,13 +399,40 @@ async fn notify_table(
 ) -> anyhow::Result<()> {
 	use crate::catalog::providers::TableProvider;
 
+	let node = table.ctx.detached().exec().root().ctx.node_id();
+	let peer_forwarding = delivery.forwards_record_changes();
 	let lives: Vec<_> = txn
 		.all_tb_lives(table.ns, table.db, &table.tb, None)
 		.await?
 		.iter()
-		.filter(|lv| missed.contains(&lv.id))
+		.filter(|lv| (!peer_forwarding || lv.node == node) && missed.contains(&lv.id))
 		.cloned()
 		.collect();
+	if peer_forwarding {
+		let mut peers = std::collections::BTreeMap::<_, Vec<_>>::new();
+		for subscription in txn.all_tb_lives(table.ns, table.db, &table.tb, None).await?.iter() {
+			if subscription.node != node && !table.seen.contains(&subscription.id) {
+				peers.entry(subscription.node).or_default().push(subscription.id);
+			}
+		}
+		for (rid, _, images) in &table.records {
+			if let Some(images) = images {
+				for (target, subscriptions) in &peers {
+					let change = crate::lq::external::PeerLiveChange::new(
+						*target,
+						subscriptions.clone(),
+						table.ns,
+						table.db,
+						rid,
+						images,
+					)?;
+					delivery
+						.send(crate::dbs::RoutedNotification::peer_change(*target, change))
+						.await;
+				}
+			}
+		}
+	}
 	if lives.is_empty() {
 		return Ok(());
 	}

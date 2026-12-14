@@ -2547,6 +2547,20 @@ impl Datastore {
 		self.id
 	}
 
+	/// Controls local admission without stopping the datastore or its notification tasks.
+	pub fn set_draining(&self, draining: bool) {
+		self.transaction_factory.set_draining(draining);
+	}
+
+	pub fn is_draining(&self) -> bool {
+		self.transaction_factory.is_draining()
+	}
+
+	/// Number of locally queued or active LIVE deliveries.
+	pub fn pending_live_deliveries(&self) -> usize {
+		self.live_query_broker.as_ref().map_or(0, |broker| broker.pending())
+	}
+
 	/// Does the datastore allow excecuting an RPC method?
 	///
 	/// Dispatch enforces this itself, so a transport does not have to. It is

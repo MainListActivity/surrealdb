@@ -430,6 +430,12 @@ impl Builder {
 		self
 	}
 
+	/// Publishes this node's internal endpoint during registration and heartbeat.
+	pub fn with_live_peer_endpoint(mut self, endpoint: String) -> Self {
+		self.http_endpoint = Some(endpoint);
+		self
+	}
+
 	/// Installs the source `SHOW CHANGES` reads from, in place of the change-feed keyspace.
 	pub fn with_changefeed_source(mut self, source: Arc<dyn ChangeFeedSource>) -> Self {
 		self.changefeed_source = Some(source);
