@@ -2,7 +2,7 @@
   "format_version": 1,
   "manifest_revision": "native-quota-v2.0",
   "fork_id": "mainlistactivity/surrealdb-native-quota",
-  "fork_release": "4.0.1-native-quota.4",
+  "fork_release": "4.0.1-native-quota.5",
   "capabilities": [
     "native-quota-v1"
   ],
@@ -20,7 +20,7 @@
     "quota_usage": 1
   },
   "cli": {
-    "release": "4.0.1-native-quota.4",
+    "release": "4.0.1-native-quota.5",
     "requires_exact_release_for_destructive_operations": true
   },
   "sdk": {
@@ -34,7 +34,7 @@
   },
   "migration": {
     "capability": "native-quota-v1",
-    "minimum_cli_release": "4.0.1-native-quota.4"
+    "minimum_cli_release": "4.0.1-native-quota.5"
   },
   "release_supply_chain": {
     "candidate_manifest_format": 1,
@@ -67,7 +67,8 @@
       "4.0.1-native-quota.1",
       "4.0.1-native-quota.2",
       "4.0.1-native-quota.3",
-      "4.0.1-native-quota.4"
+      "4.0.1-native-quota.4",
+      "4.0.1-native-quota.5"
     ],
     "vanilla_binary_allowed": false,
     "older_fork_binary_allowed": false,
@@ -173,7 +174,7 @@
   "oci_labels": {
     "org.opencontainers.image.vendor": "MainListActivity",
     "io.mainlistactivity.surrealdb.fork": "mainlistactivity/surrealdb-native-quota",
-    "io.mainlistactivity.surrealdb.fork-release": "4.0.1-native-quota.4",
+    "io.mainlistactivity.surrealdb.fork-release": "4.0.1-native-quota.5",
     "io.mainlistactivity.surrealdb.manifest-revision": "native-quota-v2.0",
     "io.mainlistactivity.surrealdb.quota-contract": "native-quota-v1",
     "io.mainlistactivity.surrealdb.storage-format": "1",

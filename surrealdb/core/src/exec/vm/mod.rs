@@ -40,6 +40,7 @@ pub(crate) mod dispatch;
 mod entries;
 pub(crate) mod footprint;
 mod manifest;
+pub(crate) mod quiesce;
 pub(crate) mod quota;
 pub(crate) mod serve;
 pub(crate) use dispatch::Deref;

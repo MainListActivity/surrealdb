@@ -371,6 +371,10 @@ async fn dml_inner(
 			..
 		}
 		| StoreInstr::CompactAll
+		| StoreInstr::QuiesceWrites {
+			..
+		}
+		| StoreInstr::UnquiesceWrites
 		| StoreInstr::SetQueryTimeout {
 			..
 		}
@@ -1603,6 +1607,18 @@ async fn step_inner(
 			ctx.txn().compact_raw(range).await.map_err(ControlFlow::Err)?;
 		}
 		StoreInstr::CompactAll => ctx.txn().compact_all().await.map_err(ControlFlow::Err)?,
+		StoreInstr::QuiesceWrites {
+			timeout,
+			lease,
+			dst,
+		} => {
+			let token =
+				super::quiesce::quiesce(ctx, *timeout, *lease).await.map_err(ControlFlow::Err)?;
+			write(regs, *dst, token);
+		}
+		StoreInstr::UnquiesceWrites => {
+			super::quiesce::unquiesce(ctx).await.map_err(ControlFlow::Err)?;
+		}
 		StoreInstr::SetQueryTimeout {
 			timeout,
 		} => {
@@ -4001,6 +4017,8 @@ fn speculative_skip(instr: &StoreInstr) -> bool {
 			| StoreInstr::SetQueryTimeout { .. }
 			| StoreInstr::Compact { .. }
 			| StoreInstr::CompactAll
+			| StoreInstr::QuiesceWrites { .. }
+			| StoreInstr::UnquiesceWrites
 			| StoreInstr::RetireIndexLocally { .. }
 			| StoreInstr::KillOnCommit { .. }
 			| StoreInstr::RefuseBlockingBuild { .. }

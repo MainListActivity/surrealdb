@@ -536,6 +536,11 @@ pub enum Cl {
 	Compact,
 	/// `QUERY_TIMEOUT a`.
 	QueryTimeout,
+	/// `QUIESCE WRITES [TIMEOUT t] [LEASE l]`: `a` index into `extra` of
+	/// `[timeout duration or NONE, lease duration or NONE]`.
+	QuiesceWrites,
+	/// `UNQUIESCE`.
+	Unquiesce,
 	/// `PREPARE [REMOVE]`.
 	PrepareRemove,
 	/// `FLEXIBLE` on its own, in `ALTER FIELD`.

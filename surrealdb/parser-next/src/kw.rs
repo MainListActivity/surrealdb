@@ -33,6 +33,10 @@ macro_rules! keywords {
 }
 
 keywords! {
+	Quiesce = "QUIESCE",
+	Unquiesce = "UNQUIESCE",
+	Writes = "WRITES",
+	Lease = "LEASE",
 	Quota = "QUOTA",
 	Expect = "EXPECT",
 	Generation = "GENERATION",

@@ -344,7 +344,10 @@ jobs:
   clippy-no-surrealism:
     name: Check clippy (surrealism off)
     needs: changes
-    if: ${{ needs.changes.outputs.docs_only != 'true' }}
+    # Pull requests lint the default feature set in `clippy`; the surrealism-off
+    # arms are pushed-only here, as the fork's changes rarely touch them and the
+    # job recompiles the workspace from nothing shared with `clippy`.
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.docs_only != 'true'
     runs-on: ${{ github.repository == 'surrealdb/surrealdb' && 'runner-arm-16-cores' || 'ubuntu-24.04-arm' }}
     steps:
       - name: Harden the runner (Audit all outbound calls)

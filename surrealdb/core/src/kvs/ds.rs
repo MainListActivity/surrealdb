@@ -2115,6 +2115,15 @@ impl Datastore {
 		}
 	}
 
+	/// The write-count tracker a write quiescence drains on, for test harnesses
+	/// holding a drain open deterministically through
+	/// [`surrealdb_datastore::triggers::LiveWrites::hold_commit_for_test`].
+	#[cfg(any(test, feature = "test-hooks"))]
+	#[doc(hidden)]
+	pub fn live_writes_for_test(&self) -> &surrealdb_datastore::triggers::LiveWrites {
+		self.transaction_factory.live_writes()
+	}
+
 	/// Create a test-only datastore facade that shares the same durable KV engine
 	/// while resetting process-local state.
 	///

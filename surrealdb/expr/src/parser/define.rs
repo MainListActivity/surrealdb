@@ -1655,6 +1655,17 @@ impl Lower<'_> {
 				let mut s = AlterSystemStatement::default();
 				for c in clauses {
 					match (unsafe_cl(c.op), drop(c)) {
+						(Cl::QuiesceWrites, _) => {
+							let rec = self.rec(c.a, 2);
+							let dur = |slot: u32| -> R<Option<Duration>> {
+								if slot == NONE {
+									return Ok(None);
+								}
+								self.duration(slot).map(Some)
+							};
+							s.quiesce_writes = Some((dur(rec[0])?, dur(rec[1])?));
+						}
+						(Cl::Unquiesce, _) => s.unquiesce = true,
 						(_, Some(_)) => s.query_timeout = AlterKind::Drop,
 						(Cl::Compact, _) => s.compact = true,
 						(Cl::Compatibility, _) => s.compatibility = Some(self.compatibility(c)?),

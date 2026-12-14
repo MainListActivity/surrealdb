@@ -314,8 +314,15 @@ impl Expr {
 			| Expr::Define(_)
 			| Expr::Remove(_)
 			| Expr::Rebuild(_)
-			| Expr::Upsert(_)
-			| Expr::Alter(_) => false,
+			| Expr::Upsert(_) => false,
+			// An `ALTER SYSTEM` of only write-quiescence operations writes nothing
+			// through its transaction and runs read-only; every other alteration
+			// writes. See [`AlterSystemStatement::quiesce_only`].
+			Expr::Alter(alter) => matches!(
+				alter.as_ref(),
+				crate::expr::statements::alter::AlterStatement::System(system)
+					if system.quiesce_only()
+			),
 		}
 	}
 

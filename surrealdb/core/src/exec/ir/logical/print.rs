@@ -2765,7 +2765,13 @@ text_enum!(AlterObject {
 		Access(access: Box<AlterAccess>)
 	]
 	named [
-		System { query_timeout: AlterKind<u16>, compact: bool, compatibility: Option<u8> },
+		System {
+			query_timeout: AlterKind<u16>,
+			compact: bool,
+			compatibility: Option<u8>,
+			quiesce_writes: Option<(Option<Duration>, Option<Duration>)>,
+			unquiesce: bool
+		},
 		Namespace { compact: bool },
 		Database { name: Option<u16>, compact: bool, compatibility: Option<u8> },
 		Api {

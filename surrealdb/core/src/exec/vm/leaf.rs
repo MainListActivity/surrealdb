@@ -455,6 +455,10 @@ fn store(instr: &StoreInstr) -> Class {
 			..
 		}
 		| StoreInstr::CompactAll
+		| StoreInstr::QuiesceWrites {
+			..
+		}
+		| StoreInstr::UnquiesceWrites
 		| StoreInstr::SetQueryTimeout {
 			..
 		}

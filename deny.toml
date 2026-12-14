@@ -94,11 +94,33 @@ yanked = "warn"
 #   and the bulk API, which are the only forms we use. Clearing these is the zstd 0.14.3 /
 #   zstd-safe 8.2.0 bump, which `tonic` (`zstd = "^0.13"`) and `surrealkv` pin out until an
 #   upstream release carries it.
+# - for RUSTSEC-2026-0543, chrono is unmaintained and every version is affected, so there is
+#   no upgrade that clears it. It is a direct workspace dependency of the datetime types that
+#   SurrealQL exposes (`surrealdb/types`, `surrealdb/runtime` and the catalog) and is also
+#   reached through `object_store`. The advisory is informational — no vulnerability is
+#   alleged — and clearing it means migrating the public datetime surface off chrono, which
+#   is a breaking-change project of its own.
+# - for RUSTSEC-2026-0542, humantime is unmaintained and every version is affected, so there
+#   is no upgrade that clears it. It is a direct workspace dependency used for human-readable
+#   duration parsing and is also reached through `object_store`. The advisory is informational
+#   — no vulnerability is alleged — and clearing it means migrating duration parsing to a
+#   maintained crate or vendoring the parser.
+# - for RUSTSEC-2026-0620, `curve25519-dalek 4.1.3` has incorrect scalar multiplication in
+#   its AVX-512 backend. It reaches us only through `ed25519-dalek` / `ssh-key` in
+#   `surrealism-verify`, checking module signatures against public keys. The advisory's
+#   affected architecture is x86_64 only, and for the 4.x line the AVX-512 backend requires
+#   a nightly compiler — release builds use stable, so the backend cannot be selected at
+#   all — and even where it could, the worst case is a valid signature reading as invalid.
+#   Clearing it means the dalek crates releasing a patched line that `ed25519-dalek` and
+#   `ssh-key` upgrade to.
 # - for RUSTSEC-2026-0441, `pin-utils` is unmaintained and every version is affected, so there
 #   is no upgrade that clears it. It reaches us only through `wasmtimer 0.4.3`, which uses it
 #   for pinned-timer polling internals: a small, stable utility crate with no unsafe of ours.
 #   Clearing it means wasmtimer dropping the dependency or the workspace moving off wasmtimer.
 ignore = [
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0542",
+    "RUSTSEC-2026-0620",
     "RUSTSEC-2026-0441",
     "RUSTSEC-2025-0141",
     "RUSTSEC-2023-0071",

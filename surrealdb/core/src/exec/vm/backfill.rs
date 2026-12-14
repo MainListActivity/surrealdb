@@ -339,6 +339,10 @@ pub(super) async fn step(
 			..
 		}
 		| StoreInstr::CompactAll
+		| StoreInstr::QuiesceWrites {
+			..
+		}
+		| StoreInstr::UnquiesceWrites
 		| StoreInstr::SetQueryTimeout {
 			..
 		}

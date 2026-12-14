@@ -3810,7 +3810,15 @@ impl Ddl<'_, '_> {
 				query_timeout,
 				compact,
 				compatibility,
-			} => self.alter_system(query_timeout, *compact, *compatibility),
+				quiesce_writes,
+				unquiesce,
+			} => self.alter_system(
+				query_timeout,
+				*compact,
+				*compatibility,
+				*quiesce_writes,
+				*unquiesce,
+			),
 			AlterObject::Table(table) => self.alter_table(attrs, table),
 			AlterObject::Api {
 				path,
@@ -3960,10 +3968,26 @@ impl Ddl<'_, '_> {
 		query_timeout: &AlterKind<OperandSlot>,
 		compact: bool,
 		compatibility: Option<u8>,
+		quiesce_writes: Option<(Option<std::time::Duration>, Option<std::time::Duration>)>,
+		unquiesce: bool,
 	) -> Result<(), IrError> {
 		self.guard()?;
 		if compact {
 			self.store(StoreInstr::CompactAll);
+		}
+		let quiesce_token = if let Some((timeout, lease)) = quiesce_writes {
+			let dst = self.reg()?;
+			self.store(StoreInstr::QuiesceWrites {
+				timeout,
+				lease,
+				dst,
+			});
+			Some(dst)
+		} else {
+			None
+		};
+		if unquiesce {
+			self.store(StoreInstr::UnquiesceWrites);
 		}
 		let timeout = match query_timeout {
 			AlterKind::None => None,
@@ -3986,6 +4010,13 @@ impl Ddl<'_, '_> {
 			self.store(StoreInstr::SetDefaultCompatibility {
 				level,
 			});
+		}
+		if let Some(token) = quiesce_token {
+			self.emit(Instr::Emit {
+				src: token,
+			});
+			self.emit(Instr::EndRow);
+			return Ok(());
 		}
 		self.answer_none()
 	}

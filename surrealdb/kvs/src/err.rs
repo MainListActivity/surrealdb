@@ -86,6 +86,15 @@ pub enum Error {
 	#[error("Transaction conflict: {0}. This transaction can be retried")]
 	TransactionConflict(String),
 
+	/// A write quiescence refused the commit. Not retryable internally: the
+	/// barrier holds for minutes at a time, so rerunning the statement would
+	/// either hold the connection for the whole lease or land the write after
+	/// the lease lapses — a commit the refusal exists to prevent surfacing as
+	/// a silent success. The error reaches the caller at once; retrying after
+	/// the quiescence is released is the caller's decision.
+	#[error("writes are quiesced for maintenance; retry after the quiescence is released")]
+	WritesQuiesced,
+
 	/// The transaction was already cancelled or committed
 	#[error("Couldn't update a finished transaction")]
 	TransactionFinished,

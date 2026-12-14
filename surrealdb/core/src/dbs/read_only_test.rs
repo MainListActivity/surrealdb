@@ -1155,9 +1155,38 @@ mod vm {
 			&& crate::exec::logical::footprint::of(op, h.read.function_registry()).writes.is_empty()
 	}
 
+	/// Whether the op tree holds a write-quiescence operation: an `ALTER
+	/// SYSTEM` of only quiescence operations, which arms or releases the
+	/// write barrier. The barrier is the datastore's in-memory state, so the
+	/// operation is a side effect the program answers `ReadWrite` for while
+	/// the transaction writes nothing — and it must not open a write
+	/// transaction: one opened before the activation is counted in the drain,
+	/// so the statement would wait for itself.
+	fn holds_quiescence(op: &LogicalOp) -> bool {
+		use crate::expr::logical::LogicalDdlStatement;
+		use crate::expr::statements::alter::AlterStatement;
+		let mut found = false;
+		let _ = op.visit_ops_deep(&mut |node| {
+			if let LogicalOp::Ddl(ddl) = node {
+				found |= matches!(
+					&ddl.statement,
+					LogicalDdlStatement::Alter(alter)
+						if matches!(alter.as_ref(), AlterStatement::System(system) if system.quiesce_only())
+				);
+			}
+			ControlFlow::<()>::Continue(())
+		});
+		found
+	}
+
+	fn explained_by_quiescence(op: &LogicalOp, h: &Harness) -> bool {
+		holds_quiescence(op)
+			&& crate::exec::logical::footprint::of(op, h.read.function_registry()).writes.is_empty()
+	}
+
 	/// Whether a statement the VM planned violates the contract: its program is
-	/// `ReadWrite`, its classification is read-only, and nothing but a sleep
-	/// accounts for the difference.
+	/// `ReadWrite`, its classification is read-only, and neither a sleep nor a
+	/// quiescence operation accounts for the difference.
 	fn is_unexplained(read_only: bool, mode: AccessMode, explained_by_sleep: bool) -> bool {
 		mode == AccessMode::ReadWrite && read_only && !explained_by_sleep
 	}
@@ -1222,6 +1251,37 @@ mod vm {
 			);
 		}
 
+		let quiescence_explained = |sql: &'static str| {
+			let mut ast = crate::syn::parse(sql).expect("fixture should parse");
+			let Some(surrealdb_expr::parser::TopLevelExpr::Expr(expr)) = ast.expressions.pop()
+			else {
+				panic!("fixture is not a bare expression: {sql}");
+			};
+			let op = Harness::lower(&expr).expect("fixture should lower");
+			explained_by_quiescence(&op, &h)
+		};
+		for sql in [
+			"ALTER SYSTEM QUIESCE WRITES",
+			"ALTER SYSTEM QUIESCE WRITES TIMEOUT 10s LEASE 60s",
+			"ALTER SYSTEM UNQUIESCE",
+		] {
+			assert!(
+				quiescence_explained(sql),
+				"`{sql}` only operates the barrier, so the exception should excuse it"
+			);
+		}
+		for sql in [
+			"ALTER SYSTEM COMPACT",
+			"ALTER SYSTEM QUIESCE WRITES COMPACT",
+			"RETURN 1",
+			"CREATE log",
+		] {
+			assert!(
+				!quiescence_explained(sql),
+				"`{sql}` is not only a quiescence operation, so the exception must not excuse it"
+			);
+		}
+
 		for (read_only, mode, sleeps, unexplained) in [
 			(true, AccessMode::ReadWrite, false, true),
 			(true, AccessMode::ReadWrite, true, false),
@@ -1251,13 +1311,20 @@ mod vm {
 	/// the origin of the mode instead:
 	///
 	/// > For every statement the VM plans, if the program is `ReadWrite` and
-	/// > `read_only()` is `true`, the statement sleeps and its logical plan
-	/// > names no write.
+	/// > `read_only()` is `true`, the statement sleeps or holds only
+	/// > write-quiescence operations, and its logical plan names no write.
 	///
-	/// [`explained_by_sleep`] is the whole of the exception list. It may
-	/// shrink and must not grow without a decision: an entry means "this
-	/// construct's `ReadWrite` is known not to be a storage write", and a
-	/// write appearing behind it is the failure it is shaped to expose.
+	/// The quiescence entry is the same shape as the sleep's, with one harder
+	/// edge: arming the barrier is the datastore's in-memory side effect, so
+	/// the transaction writes nothing, and a write transaction opened before
+	/// the activation is counted in the drain — the statement would wait for
+	/// itself, so it must run read-only.
+	///
+	/// [`explained_by_sleep`] and [`explained_by_quiescence`] are the whole of
+	/// the exception list. It may shrink and must not grow without a
+	/// decision: an entry means "this construct's `ReadWrite` is known not to
+	/// be a storage write", and a write appearing behind it is the failure it
+	/// is shaped to expose.
 	///
 	/// A program's mode is a property of what the VM plans, so only statements
 	/// that plan contribute. Each statement is planned alone, against a
@@ -1354,7 +1421,8 @@ mod vm {
 					sweep.declined += 1;
 					continue;
 				};
-				let sleeps = read_only && explained_by_sleep(&op, &h);
+				let explained =
+					read_only && (explained_by_sleep(&op, &h) || explained_by_quiescence(&op, &h));
 				let Ok(plan) = h.plan_op(read_only, op).await else {
 					sweep.declined += 1;
 					continue;
@@ -1365,7 +1433,7 @@ mod vm {
 					continue;
 				}
 				sweep.writing += 1;
-				if is_unexplained(read_only, mode, sleeps) {
+				if is_unexplained(read_only, mode, explained) {
 					unexplained.push(format!(
 						"{}: `{}` claimed read_only(), planned ReadWrite, and is not a sleep",
 						path.strip_prefix(&corpus).unwrap_or(path).display(),

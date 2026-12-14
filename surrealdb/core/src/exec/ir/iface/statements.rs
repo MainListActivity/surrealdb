@@ -811,6 +811,10 @@ pub(crate) enum AlterObject {
 		compact: bool,
 		/// `COMPATIBILITY <level>`: the level a database created without one takes.
 		compatibility: Option<u8>,
+		/// `QUIESCE WRITES [TIMEOUT t] [LEASE l]` as literals.
+		quiesce_writes: Option<(Option<std::time::Duration>, Option<std::time::Duration>)>,
+		/// `UNQUIESCE`.
+		unquiesce: bool,
 	},
 	Namespace {
 		compact: bool,

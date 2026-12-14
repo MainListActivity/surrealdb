@@ -852,10 +852,11 @@ impl LiveTransactions {
 pub const WRITE_COMMIT_BOUND: std::time::Duration = surrealdb_kvs::api::DEFAULT_WRITE_COMMIT_BOUND;
 
 /// How long a write commit abandoned at [`WRITE_COMMIT_BOUND`] still counts as under way in its
-/// epoch ([`LiveWrites::hold_commit`]). A storage engine that commits in two phases may still
-/// land a commit its client stopped waiting for, so the node answers no write barrier that would
-/// pass it until this has elapsed: by then the commit has landed, or never will, within the
-/// window a build allows a node left out of its wait.
+/// epoch. A storage engine that commits in two phases may still
+/// land a commit its client stopped waiting for, so the commit counts as under way until a
+/// probe of its primary key proves the outcome fixed; this settle — the lock TTL plus margin —
+/// is how long the probe waits before its answer is final, not a pause the drain substitutes
+/// for proof.
 pub const ABANDONED_COMMIT_SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The fence that stops a datastore whose heartbeat has lapsed from committing writes to a store
@@ -959,7 +960,6 @@ impl WriteFence {
 /// fences every table ([`Self::fence_through`]). A commit counts itself as under way before it
 /// reads the fence, and a wait reads the commits under way after it sets the fence, so no commit a
 /// fence should refuse lands after the wait ends.
-#[derive(Default)]
 pub struct LiveWrites {
 	epoch: AtomicU64,
 	/// Open write transactions, and commits under way, by the epoch they opened in, in shards a
@@ -995,6 +995,89 @@ pub struct LiveWrites {
 	/// How long a write waits for a definition's transaction to end, in milliseconds, or 0 for
 	/// [`DEFINITION_HOLD_WAIT`] ([`Self::set_definition_hold_wait`]).
 	hold_wait_ms: AtomicU64,
+	/// Writes are refused at commit while this monotonic-nanoseconds deadline is in the
+	/// future: the lease of a write quiescence (see [`Self::arm_quiesce`]). 0 while
+	/// writes flow. The lease expires lazily — no task revokes it; the check at commit
+	/// admission reads the clock. A deadline in the past is no quiescence, so a crashed
+	/// operator never leaves the store refusing writes past the lease it asked for.
+	/// The clock is monotonic, not the wall clock: a wall-clock rewind cannot move a
+	/// deadline back into the future, so once a lease has lapsed its token never names
+	/// a barrier again — the lapse is irreversible by construction.
+	quiesce_deadline_nanos: AtomicU64,
+	/// The epoch [`Self::activate_quiesce`] answered for the quiescence currently
+	/// armed: its token. Every activation advances the epoch, so two activations
+	/// never share a token, and a read that finds the same token twice has found
+	/// one uninterrupted quiescence. `u64::MAX` while none is armed — a valid
+	/// epoch is small enough never to reach it.
+	quiesce_since: AtomicU64,
+	/// The epoch the armed quiescence's drain waits through: the raw count epoch
+	/// the token embeds, kept alongside because the token's high bits are the
+	/// process generation, not the epoch.
+	quiesce_epoch: AtomicU64,
+	/// The wall-clock millisecond the armed quiescence was activated at, as the
+	/// node membership heartbeats date themselves: a writer joining the store
+	/// after the activation heartbeats at or after it, which is how a drain or a
+	/// re-issued activation knows the single-writer condition no longer holds.
+	quiesce_activated_wall_ms: AtomicU64,
+	/// This process's generation, mixed into the high bits of every quiescence
+	/// token: a restart re-activating a barrier answers a token whose generation
+	/// bits differ, so a continuity reader comparing tokens across a restart can
+	/// never mistake two barriers for one — however the low epoch bits collide.
+	generation: u32,
+	/// Serialises the check-and-arm of [`Self::arm_quiesce`]: two activations running
+	/// it at once would advance the epoch twice and answer two tokens for what the
+	/// store arms as one barrier — the second overwriting the first's `quiesce_since`,
+	/// and the first's drain answering a token the barrier no longer reports. Under
+	/// the lock one activation arms and every later one joins it.
+	quiesce_arm: parking_lot::Mutex<()>,
+	/// Commits whose outcome the store could not report, each held counted as
+	/// under way until a probe proves its finality: the key is the commit's
+	/// primary — the transaction client's first buffered write — whose lock a
+	/// probe read forces to be resolved once its TTL has run, fixing the whole
+	/// transaction's fate; or finds neither lock nor write, meaning the commit
+	/// never reached the store and never will without its dead driver. A drain
+	/// does not pass while one is unproven: finality unknown is finality
+	/// unproven, and the maintenance the drain answers for must not run on it.
+	pending_finality: parking_lot::Mutex<Vec<PendingFinality>>,
+}
+
+/// A commit held for proof of finality. See [`LiveWrites::pending_finality`].
+pub struct PendingFinality {
+	/// The commit primary key a probe reads.
+	pub key: Vec<u8>,
+	epoch: u64,
+	shard: LiveShard,
+	/// The monotonic nanos before which probing is pointless: the lock TTL the
+	/// transaction client arms — 20s, `MAX_TTL` in the client — plus margin, so
+	/// a prewrite stranded in flight lands inside it. Before it a probe can
+	/// find a live lock whose resolution has not yet been forced; after it the
+	/// probe's answer is final.
+	pub not_before_nanos: u64,
+}
+
+impl Default for LiveWrites {
+	fn default() -> Self {
+		Self {
+			epoch: AtomicU64::default(),
+			epochs: Default::default(),
+			fence: AtomicU64::default(),
+			table_fences: parking_lot::Mutex::new(HashMap::new()),
+			has_table_fences: AtomicBool::default(),
+			waits: parking_lot::Mutex::new(Waits::default()),
+			own_barriers: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+			raises: tokio::sync::Mutex::new(()),
+			holds: Mutex::new(Vec::new()),
+			has_holds: AtomicBool::default(),
+			hold_wait_ms: AtomicU64::default(),
+			quiesce_deadline_nanos: AtomicU64::default(),
+			quiesce_since: AtomicU64::new(u64::MAX),
+			quiesce_epoch: AtomicU64::new(u64::MAX),
+			quiesce_activated_wall_ms: AtomicU64::new(0),
+			generation: uuid::Uuid::new_v4().as_u128() as u32 & 0x7FFF_FFFF,
+			quiesce_arm: parking_lot::Mutex::new(()),
+			pending_finality: parking_lot::Mutex::new(Vec::new()),
+		}
+	}
 }
 
 /// A table a fence refuses the writes of.
@@ -1099,6 +1182,15 @@ impl DefinitionHold {
 pub struct WrittenTables {
 	/// The encoded root of each table written.
 	roots: Vec<Vec<u8>>,
+	/// The first key a write was recorded for: on a store whose transaction
+	/// client picks the first buffered write as the commit primary — TiKV's
+	/// client does — this is the primary, whose commit record decides the
+	/// whole transaction's fate. A finality probe of an abandoned commit
+	/// reads it: resolving its lock forces the primary's status to be
+	/// determined, and finding neither lock nor write after the prewrite
+	/// could still be in flight means the transaction can never commit —
+	/// either way the outcome is fixed.
+	first_key: Option<Vec<u8>>,
 	/// Whether a write may have reached any table.
 	every: bool,
 	/// Whether a write may have reached a durable index build state key
@@ -1132,6 +1224,9 @@ impl WrittenTables {
 	/// write has returned, whatever it returned.
 	#[must_use]
 	pub fn note_key(&mut self, key: &[u8]) -> bool {
+		if self.first_key.is_none() {
+			self.first_key = Some(key.to_vec());
+		}
 		if self.every {
 			return false;
 		}
@@ -1152,6 +1247,12 @@ impl WrittenTables {
 			}
 			None => false,
 		}
+	}
+
+	/// The first key a write was recorded for, if any: the commit primary on a
+	/// store whose client primaries the first buffered write.
+	pub fn first_key(&self) -> Option<&[u8]> {
+		self.first_key.as_deref()
 	}
 
 	/// Whether a key of `table` was recorded as written.
@@ -1202,6 +1303,9 @@ impl WrittenTables {
 	/// [`Self::note_key`].
 	#[must_use]
 	pub fn note_range(&mut self, start: &[u8], end: &[u8]) -> bool {
+		if self.first_key.is_none() {
+			self.first_key = Some(start.to_vec());
+		}
 		if self.every || start >= end {
 			return false;
 		}
@@ -1523,6 +1627,171 @@ impl LiveWrites {
 		epoch
 	}
 
+	/// Nanoseconds on a process-local monotonic clock: the timebase every quiescence
+	/// deadline is armed and read against. Monotonic by construction — unlike the wall
+	/// clock it never rewinds, so a lease deadline once in the past stays in the past,
+	/// and a wall-clock correction cannot reactivate a lapsed barrier.
+	fn monotonic_nanos() -> u64 {
+		static BASE: std::sync::OnceLock<web_time::Instant> = std::sync::OnceLock::new();
+		BASE.get_or_init(web_time::Instant::now).elapsed().as_nanos() as u64
+	}
+
+	/// Arm a write quiescence, or join the one already armed: refuse every write
+	/// commit admitted from now on until the lease runs out, and answer the token —
+	/// the epoch — a drain waits through. With one already armed whose lease holds,
+	/// answers its token unchanged: arming again would replace the token a reader of
+	/// continuity holds, and every activation advances the epoch, so no two activations
+	/// ever share a token.
+	///
+	/// The deadline is armed first, then the epoch advanced, then the token published —
+	/// one linearization order: a commit counted before the advance is in an epoch the
+	/// drain waits through and either reads the armed deadline (refused) or is counted
+	/// as under way (waited for); a commit counted after it necessarily reads the armed
+	/// deadline, because its counting is after the advance which is after the arming —
+	/// refused. No write commit admitted after this returns can land, and none counted
+	/// into the answered epoch or earlier is missed by the drain. The transient
+	/// refused-commit counts of writes opening after the advance accumulate in the new
+	/// epoch, where [`Self::commits_settled`] never reads them.
+	pub fn arm_quiesce(&self, lease: std::time::Duration, activated_wall_ms: u64) -> u64 {
+		let _guard = self.quiesce_arm.lock();
+		if let Some(token) = self.quiesce_token() {
+			return token;
+		}
+		let lease_nanos = lease.as_nanos().min(u64::MAX as u128 - Self::monotonic_nanos() as u128);
+		let deadline = Self::monotonic_nanos() + lease_nanos as u64;
+		self.quiesce_deadline_nanos.store(deadline, Ordering::SeqCst);
+		let since = self.advance();
+		// The token embeds the epoch in its low bits and the process generation in
+		// its high bits, so no two activations answer the same one — not across a
+		// release or a lapsed lease, and not across a process restart, where the
+		// epoch alone could collide with the barrier the restart erased.
+		let token = ((self.generation as u64) << 32) | (since & 0xFFFF_FFFF);
+		self.quiesce_epoch.store(since, Ordering::SeqCst);
+		self.quiesce_activated_wall_ms.store(activated_wall_ms, Ordering::SeqCst);
+		self.quiesce_since.store(token, Ordering::SeqCst);
+		token
+	}
+
+	/// End a write quiescence now. Idempotent: with none running this is a no-op.
+	pub fn release_quiesce(&self) {
+		self.quiesce_deadline_nanos.store(0, Ordering::SeqCst);
+		self.quiesce_since.store(u64::MAX, Ordering::SeqCst);
+		self.quiesce_epoch.store(u64::MAX, Ordering::SeqCst);
+		self.quiesce_activated_wall_ms.store(0, Ordering::SeqCst);
+	}
+
+	/// The token of the quiescence currently armed, if one's lease has not
+	/// expired. A lapsed lease is no quiescence — the deadline check is the same
+	/// lazy one commit admission applies, so this never reports a barrier a
+	/// commit would not still be refused by.
+	pub fn quiesce_token(&self) -> Option<u64> {
+		if !self.quiesce_active() {
+			return None;
+		}
+		let since = self.quiesce_since.load(Ordering::SeqCst);
+		if since == u64::MAX {
+			return None;
+		}
+		Some(since)
+	}
+
+	/// The raw epoch the armed quiescence's drain waits through — the count
+	/// epoch the token's low bits embed.
+	pub fn quiesce_epoch(&self) -> Option<u64> {
+		self.quiesce_token()?;
+		let epoch = self.quiesce_epoch.load(Ordering::SeqCst);
+		(epoch != u64::MAX).then_some(epoch)
+	}
+
+	/// The wall-clock millisecond the armed quiescence was activated at.
+	pub fn quiesce_activated_wall_ms(&self) -> u64 {
+		self.quiesce_activated_wall_ms.load(Ordering::SeqCst)
+	}
+
+	/// Whether write commits are currently refused by a write quiescence whose lease
+	/// has not expired.
+	pub fn quiesce_active(&self) -> bool {
+		let deadline = self.quiesce_deadline_nanos.load(Ordering::SeqCst);
+		if deadline == 0 {
+			return false;
+		}
+		Self::monotonic_nanos() < deadline
+	}
+
+	/// The epoch a write quiescence currently armed waits through and the commits of
+	/// write transactions counted into it or earlier have all ended, if a drain of
+	/// `since` has completed: none of their commits is under way, so with every later
+	/// commit refused no write can still land from before the quiescence began.
+	pub fn quiesce_drained(&self, since: u64) -> bool {
+		self.commits_settled(since)
+	}
+
+	/// Count a commit as under way in the current epoch without any real transaction,
+	/// answering the epoch and shard [`Self::release_commit_for_test`] ends the count with:
+	/// a test harness holds the count so a write quiescence drain cannot settle for exactly
+	/// as long as a storage engine too slow to land a real commit would hold it.
+	#[cfg(any(test, feature = "test-hooks"))]
+	pub fn hold_commit_for_test(&self) -> (u64, LiveShard) {
+		let shard = LiveShard::default();
+		let epoch = self.epoch.load(Ordering::SeqCst);
+		self.counts(shard).lock().entry(epoch).or_default().committing += 1;
+		(epoch, shard)
+	}
+
+	/// End a count [`Self::hold_commit_for_test`] began.
+	#[cfg(any(test, feature = "test-hooks"))]
+	pub fn release_commit_for_test(&self, epoch: u64, shard: LiveShard) {
+		self.end_commit(epoch, shard);
+	}
+
+	/// Hold a commit counted as under way until a probe proves its finality:
+	/// counted exactly as a stranded commit is, but released by proof rather
+	/// than by a wait. `ttl` is the lock TTL the probe waits before concluding.
+	pub fn hold_commit_until_proven(
+		&self,
+		epoch: u64,
+		shard: LiveShard,
+		key: Vec<u8>,
+		ttl: std::time::Duration,
+	) {
+		self.counts(shard).lock().entry(epoch).or_default().committing += 1;
+		let not_before_nanos =
+			Self::monotonic_nanos() + ttl.as_nanos().min(u64::MAX as u128) as u64;
+		self.pending_finality.lock().push(PendingFinality {
+			key,
+			epoch,
+			shard,
+			not_before_nanos,
+		});
+	}
+
+	/// The primary keys awaiting proof, each with whether its TTL has run —
+	/// what a drain probes. Only a probe of one whose TTL has run may conclude.
+	pub fn pending_finality(&self) -> Vec<(Vec<u8>, bool)> {
+		let now = Self::monotonic_nanos();
+		self.pending_finality
+			.lock()
+			.iter()
+			.map(|pending| (pending.key.clone(), now >= pending.not_before_nanos))
+			.collect()
+	}
+
+	/// Count the commit whose probe read `key` as proven: the read forced its
+	/// lock's resolution or found nothing the dead driver could still land —
+	/// either way the outcome is fixed, so the hold ends.
+	pub fn prove_finality(&self, key: &[u8]) {
+		let found = {
+			let mut pending = self.pending_finality.lock();
+			pending
+				.iter()
+				.position(|pending| pending.key == key)
+				.map(|position| pending.remove(position))
+		};
+		if let Some(found) = found {
+			self.end_commit(found.epoch, found.shard);
+		}
+	}
+
 	/// Count a write transaction counted into `epoch`, in `shard`, out again.
 	pub(crate) fn close(&self, epoch: u64, shard: LiveShard) {
 		let mut epochs = self.counts(shard).lock();
@@ -1555,13 +1824,6 @@ impl LiveWrites {
 			return fences.values().any(|fence| epoch < *fence);
 		}
 		written.roots.iter().any(|root| fences.get(root).is_some_and(|fence| epoch < *fence))
-	}
-
-	/// Count a commit of a transaction of `epoch`, abandoned before its outcome was known, as under
-	/// way until [`Self::end_commit`]: a wait that would pass it waits for it as for a commit still
-	/// running ([`ABANDONED_COMMIT_SETTLE`]).
-	pub(crate) fn hold_commit(&self, epoch: u64, shard: LiveShard) {
-		self.counts(shard).lock().entry(epoch).or_default().committing += 1;
 	}
 
 	/// Count a commit counted by [`Self::begin_commit`] as no longer under way.
