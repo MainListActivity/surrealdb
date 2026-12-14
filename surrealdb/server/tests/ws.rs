@@ -98,7 +98,11 @@ impl TestServer {
 	/// Connects a raw Json-format WebSocket client, authenticated as root
 	/// against the `test`/`test` namespace and database.
 	async fn connect(&self) -> WsClient {
-		let mut request = format!("ws://{}/rpc", self.address)
+		self.connect_with_query("").await
+	}
+
+	async fn connect_with_query(&self, query: &str) -> WsClient {
+		let mut request = format!("ws://{}/rpc{query}", self.address)
 			.into_client_request()
 			.expect("a websocket request");
 		request
@@ -464,6 +468,50 @@ fn an_unknown_method_answers_with_method_not_found() {
 			)
 			.await;
 		assert!(alive.get("error").is_none(), "the connection is still usable: {alive}");
+	});
+}
+
+#[test]
+fn live_event_ids_match_across_subscriptions_and_differ_across_writes() {
+	with_big_stack(|| async {
+		let server = TestServer::start().await;
+		let mut first = server.connect_with_query("?live_event_ids=1").await;
+		let mut second = server.connect_with_query("?live_event_ids=1").await;
+		let mut writer = server.connect().await;
+		for client in [&mut first, &mut second] {
+			let response = client
+				.request(serde_json::json!({
+					"id": "live", "method": "query",
+					"params": ["DEFINE TABLE IF NOT EXISTS live_identity; LIVE SELECT * FROM live_identity;"],
+				}))
+				.await;
+			assert_eq!(response["result"][1]["status"], "OK", "{response}");
+		}
+		let mut ids = Vec::new();
+		for value in [0, 1, 2, 1] {
+			let response = writer
+				.request(serde_json::json!({
+					"id": "write", "method": "query",
+					"params": [format!("UPSERT live_identity:one SET value = {value};")],
+				}))
+				.await;
+			assert_eq!(response["result"][0]["status"], "OK", "{response}");
+			let a = first.recv().await;
+			let b = second.recv().await;
+			assert_eq!(a["result"]["result"], b["result"]["result"]);
+			assert_eq!(
+				a["result"]["action"],
+				if value == 0 {
+					"CREATE"
+				} else {
+					"UPDATE"
+				}
+			);
+			let payload = &a["result"]["result"];
+			assert_eq!(payload[1]["value"], value);
+			ids.push(payload[0].as_str().expect("event id").to_owned());
+		}
+		assert_ne!(ids[1], ids[3]);
 	});
 }
 

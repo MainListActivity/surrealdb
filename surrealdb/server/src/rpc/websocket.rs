@@ -117,6 +117,7 @@ pub struct Websocket {
 	pub(crate) id: Uuid,
 	/// The request and response format for messages
 	pub(crate) format: Format,
+	pub(crate) live_event_ids: bool,
 	/// The system state for all RPC WebSocket connections
 	pub(crate) state: Arc<RpcState>,
 	/// The datastore accessible to all RPC WebSocket connections
@@ -224,6 +225,7 @@ impl Websocket {
 		session: Session,
 		datastore: Arc<Datastore>,
 		state: Arc<RpcState>,
+		live_event_ids: bool,
 	) {
 		// Log the succesful WebSocket connection
 		trace!("WebSocket {id} connected");
@@ -240,6 +242,7 @@ impl Websocket {
 		let rpc = Arc::new(Websocket {
 			id,
 			format,
+			live_event_ids,
 			state: Arc::clone(&state),
 			shutdown: CancellationToken::new(),
 			cancel: surrealdb_core::ctx::CancelHandle::new(),
@@ -2111,6 +2114,7 @@ mod tests {
 		Arc::new(Websocket {
 			id,
 			format: Format::Json,
+			live_event_ids: false,
 			state,
 			datastore: ds,
 			sessions: HashMap::new(),
@@ -2152,6 +2156,7 @@ mod tests {
 		let rpc = Arc::new(Websocket {
 			id: Uuid::new_v4(),
 			format: Format::Json,
+			live_event_ids: false,
 			state,
 			datastore: ds,
 			sessions: HashMap::new(),
@@ -2198,6 +2203,7 @@ mod tests {
 				let rpc = Arc::new(Websocket {
 					id: Uuid::new_v4(),
 					format,
+					live_event_ids: false,
 					state: Arc::new(crate::rpc::RpcState::new(Arc::clone(&ds))),
 					datastore: ds,
 					sessions: HashMap::new(),
@@ -2299,6 +2305,7 @@ mod tests {
 		let rpc = Arc::new(Websocket {
 			id: Uuid::new_v4(),
 			format,
+			live_event_ids: false,
 			state: Arc::new(crate::rpc::RpcState::new(Arc::clone(&ds))),
 			datastore: ds,
 			sessions: HashMap::new(),
@@ -2422,6 +2429,7 @@ mod tests {
 				let rpc = Arc::new(Websocket {
 					id: Uuid::new_v4(),
 					format,
+					live_event_ids: false,
 					state: Arc::new(crate::rpc::RpcState::new(Arc::clone(&ds))),
 					datastore: ds,
 					sessions: HashMap::new(),
@@ -2534,6 +2542,7 @@ mod tests {
 		let rpc = Arc::new(Websocket {
 			id: rpc.id,
 			format: Format::Shaped,
+			live_event_ids: false,
 			state: Arc::clone(&rpc.state),
 			datastore: Arc::clone(&rpc.datastore),
 			sessions: HashMap::new(),
@@ -3496,6 +3505,7 @@ mod tests {
 			let rpc = Arc::new(Websocket {
 				id,
 				format: Format::Json,
+				live_event_ids: false,
 				state,
 				datastore: ds,
 				sessions: HashMap::new(),
@@ -3623,6 +3633,7 @@ mod tests {
 			let rpc = Arc::new(Websocket {
 				id,
 				format: Format::Json,
+				live_event_ids: false,
 				state: Arc::clone(&state),
 				datastore: ds,
 				sessions: HashMap::new(),
@@ -3738,6 +3749,7 @@ mod tests {
 			let rpc = Arc::new(Websocket {
 				id,
 				format: Format::Json,
+				live_event_ids: false,
 				state: Arc::clone(&state),
 				datastore: ds,
 				sessions: HashMap::new(),
@@ -3836,6 +3848,7 @@ mod tests {
 			let rpc = Arc::new(Websocket {
 				id: Uuid::new_v4(),
 				format: Format::Json,
+				live_event_ids: false,
 				state: Arc::clone(&state),
 				datastore: ds,
 				sessions: HashMap::new(),
@@ -4063,6 +4076,7 @@ mod tests {
 			let rpc = Arc::new(Websocket {
 				id,
 				format: Format::Json,
+				live_event_ids: false,
 				state,
 				datastore: ds,
 				sessions: HashMap::new(),
@@ -4454,6 +4468,7 @@ mod tests {
 		let rpc = Arc::new(Websocket {
 			id: Uuid::new_v4(),
 			format: Format::Json,
+			live_event_ids: false,
 			state,
 			datastore: ds,
 			sessions: HashMap::new(),
@@ -5286,6 +5301,7 @@ mod tests {
 			let rpc = Arc::new(Websocket {
 				id: rpc.id,
 				format: Format::Cbor,
+				live_event_ids: false,
 				state: Arc::clone(&rpc.state),
 				datastore: Arc::clone(&rpc.datastore),
 				sessions: HashMap::new(),

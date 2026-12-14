@@ -174,6 +174,8 @@ pub struct RecordChange {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PeerLiveChange {
 	pub id: Uuid,
+	#[serde(default)]
+	event_id: Option<Uuid>,
 	pub target: Uuid,
 	pub subscriptions: Vec<Uuid>,
 	key: Vec<u8>,
@@ -199,6 +201,7 @@ impl PeerLiveChange {
 		};
 		Ok(Self {
 			id: Uuid::new_v4(),
+			event_id: images.event_id,
 			target,
 			subscriptions,
 			key: RecordKey {
@@ -302,7 +305,11 @@ impl Datastore {
 			if subscriptions.is_empty() {
 				return Ok(Vec::new());
 			}
-			self.live_notifications(&subscriptions, &change, &at).await
+			let mut events = self.live_notifications(&subscriptions, &change, &at).await?;
+			for event in &mut events {
+				event.event_id = peer.event_id.map(Into::into);
+			}
+			Ok(events)
 		}
 		.await;
 		let _ = at.cancel().await;
@@ -420,6 +427,7 @@ impl Datastore {
 			table_write_ctx(self, Arc::clone(at), &ns_name, &db_name, &change.tb, None).await?;
 		let rid = change.record_id();
 		let images = Images {
+			event_id: None,
 			initial: Arc::new(before.map_or(Value::None, |r| r.data)),
 			current: Arc::new(after.map_or(Value::None, |r| r.data)),
 			action,

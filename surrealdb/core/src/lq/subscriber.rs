@@ -367,6 +367,7 @@ impl TableReplay {
 		// The action selects the same source image and emits the same
 		// notification action the inline engine does.
 		let images = Images {
+			event_id: None,
 			initial: Arc::new(event.before.clone()),
 			current: Arc::new(event.after.clone()),
 			action: match event.action {

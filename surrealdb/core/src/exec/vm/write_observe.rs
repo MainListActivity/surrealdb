@@ -266,6 +266,7 @@ async fn lives(action: Action, state: &mut State) -> FlowResult<()> {
 		return Ok(());
 	}
 	let images = Images {
+		event_id: Some(uuid::Uuid::new_v4()),
 		initial: Arc::new(row.initial.clone()),
 		current: Arc::new(row.current.clone()),
 		action,
@@ -496,7 +497,7 @@ pub(crate) async fn notify_unit(
 		skip!("a FETCH path could not be resolved", err);
 	}
 
-	envelope(subscription, session, rid, images.public_action(), result)
+	envelope(subscription, session, rid, images.public_action(), result, images.event_id)
 }
 
 /// One image reduced to what the subscriber may see, in `deriving`, the frame

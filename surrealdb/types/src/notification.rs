@@ -75,6 +75,9 @@ pub struct Notification {
 	pub record: Value,
 	/// The resulting notification content, usually the altered record content
 	pub result: Value,
+	/// Identity of this write, independent of the subscription and transport.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub event_id: Option<Uuid>,
 }
 
 impl Notification {
@@ -92,6 +95,7 @@ impl Notification {
 			action,
 			record,
 			result,
+			event_id: None,
 		}
 	}
 }

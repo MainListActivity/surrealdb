@@ -512,6 +512,7 @@ async fn images_for(
 	}
 	match action {
 		Action::Create | Action::Update if exists => Ok(Some(Images {
+			event_id: kept.and_then(|images| images.event_id),
 			initial: Arc::new(Value::None),
 			current: Arc::new(current),
 			action,
@@ -520,6 +521,7 @@ async fn images_for(
 			let mut named = crate::val::Object::default();
 			named.insert("id".to_owned(), Value::RecordId(rid.clone()));
 			Ok(Some(Images {
+				event_id: kept.and_then(|images| images.event_id),
 				initial: Arc::new(Value::Object(named)),
 				current: Arc::new(Value::None),
 				action,
