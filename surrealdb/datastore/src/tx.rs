@@ -864,6 +864,9 @@ pub struct Transaction {
 	/// Whether the heartbeat fence lets this transaction commit whatever it finds: the heartbeat's
 	/// own transaction ([`Self::exempt_from_write_fence`]).
 	write_fence_exempt: AtomicBool,
+	/// Whether a write quiescence refuses this transaction's commit ([`Self::exempt_from_quiesce`]):
+	/// for writes outside every database's keyspace, whose content no logical export can read.
+	quiesce_exempt: AtomicBool,
 	/// Whether the commit skips the store's own sync ([`Self::defer_sync`]).
 	sync_deferred: AtomicBool,
 	/// The waits for older write transactions, other than its own build's, that may have passed
@@ -2475,6 +2478,7 @@ impl Transaction {
 			serial: next_serial(),
 			opened_at: None,
 			write_fence_exempt: AtomicBool::new(false),
+			quiesce_exempt: AtomicBool::new(false),
 			sync_deferred: AtomicBool::new(false),
 			passed_waits: Default::default(),
 			write_keys_limit: OnceLock::new(),
@@ -8181,7 +8185,10 @@ impl Transaction {
 		// its commit lands no write. The refusal is not retried internally
 		// ([`surrealdb_kvs::Error::WritesQuiesced`]): the client may run the write again
 		// once the quiescence is released or its lease lapses.
-		if committing.is_some() && self.triggers.live_writes.quiesce_active() {
+		if committing.is_some()
+			&& !self.quiesce_exempt.load(Ordering::Relaxed)
+			&& self.triggers.live_writes.quiesce_active()
+		{
 			return Err(KvsError::WritesQuiesced);
 		}
 		if self.writeable()
@@ -9722,6 +9729,14 @@ impl Transaction {
 		self.write_fence_exempt.store(true, Ordering::Relaxed);
 	}
 
+	/// Let this transaction commit through a write quiescence: only for writes no logical
+	/// database export can contain — the node membership and heartbeat records beside it,
+	/// which live in the cluster keyspace outside every namespace and database. Exempting
+	/// anything an export can read would tear the backup the quiescence protects.
+	pub fn exempt_from_quiesce(&self) {
+		self.quiesce_exempt.store(true, Ordering::Relaxed);
+	}
+
 	/// Commit this transaction without waiting for the store's own sync
 	/// ([`surrealdb_kvs::api::Transactable::commit_unsynced`]): for a commit that a later
 	/// synced commit through the same store makes durable, such as a batch of an index
@@ -11178,6 +11193,7 @@ impl Transaction {
 			serial: next_serial(),
 			opened_at: None,
 			write_fence_exempt: AtomicBool::new(false),
+			quiesce_exempt: AtomicBool::new(false),
 			sync_deferred: AtomicBool::new(false),
 			passed_waits: Default::default(),
 			write_keys_limit: OnceLock::new(),

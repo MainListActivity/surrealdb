@@ -1655,6 +1655,14 @@ impl LiveWrites {
 	pub fn arm_quiesce(&self, lease: std::time::Duration, activated_wall_ms: u64) -> u64 {
 		let _guard = self.quiesce_arm.lock();
 		if let Some(token) = self.quiesce_token() {
+			// Re-issuing while one is armed renews the lease under the same token: the
+			// token is the continuity proof a reader holds, so the renewal must not
+			// replace it, and the deadline is measured from now — an activation that
+			// crashes mid-maintenance still releases writes when the renewed lease lapses.
+			let lease_nanos =
+				lease.as_nanos().min(u64::MAX as u128 - Self::monotonic_nanos() as u128);
+			let deadline = Self::monotonic_nanos() + lease_nanos as u64;
+			self.quiesce_deadline_nanos.store(deadline, Ordering::SeqCst);
 			return token;
 		}
 		let lease_nanos = lease.as_nanos().min(u64::MAX as u128 - Self::monotonic_nanos() as u128);
@@ -2417,6 +2425,41 @@ mod tests {
 			"once every write that could have missed it has ended, it is dropped"
 		);
 		assert_eq!(registrations.count.load(Ordering::Acquire), 0);
+	}
+
+	/// Re-arming an armed quiescence renews its lease under the same token: the
+	/// deadline moves out by the renewal's lease measured from now, and the
+	/// token — the continuity proof a maintenance reader holds — does not change.
+	#[test]
+	fn rearming_a_quiescence_renews_its_lease_under_the_same_token() {
+		let writes = LiveWrites::default();
+		let first = writes.arm_quiesce(std::time::Duration::from_secs(5), 1000);
+		let deadline_first = writes.quiesce_deadline_nanos.load(Ordering::SeqCst);
+		let renewed = writes.arm_quiesce(std::time::Duration::from_secs(60), 1000);
+		assert_eq!(first, renewed, "a renewal must answer the armed activation's token");
+		let deadline_renewed = writes.quiesce_deadline_nanos.load(Ordering::SeqCst);
+		assert!(
+			deadline_renewed > deadline_first,
+			"the renewal must extend the deadline: {deadline_first} -> {deadline_renewed}"
+		);
+		assert_eq!(
+			writes.quiesce_token(),
+			Some(first),
+			"the armed token a continuity reader sees must not change across a renewal"
+		);
+	}
+
+	/// Once the lease has lapsed there is nothing to renew: re-arming activates
+	/// a new barrier with a new token, so a continuity reader holding the lapsed
+	/// token learns the barrier it certified is gone.
+	#[test]
+	fn a_lapsed_lease_re_arms_as_a_new_activation() {
+		let writes = LiveWrites::default();
+		let first = writes.arm_quiesce(std::time::Duration::from_nanos(1), 1000);
+		std::thread::sleep(std::time::Duration::from_millis(2));
+		assert_eq!(writes.quiesce_token(), None, "a lapsed lease is no quiescence");
+		let second = writes.arm_quiesce(std::time::Duration::from_secs(60), 1000);
+		assert_ne!(first, second, "a lapsed activation must not be revived by re-arming");
 	}
 
 	#[test]

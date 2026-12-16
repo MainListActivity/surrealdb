@@ -48,8 +48,9 @@ const NODE_CHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 /// through in the low bits, the process generation in the high bits. Every
 /// activation advances the epoch, so no two share a token, and a restart can
 /// never re-issue one either — its generation differs however the epochs
-/// collide. Re-issuing the statement while one is armed is a no-op answering
-/// the same token — a reader that finds the same token at the start and the
+/// collide. Re-issuing the statement while one is armed renews the lease
+/// under the same token — a reader that finds the same token at the start
+/// and the
 /// end of the maintenance the quiescence covers has found one uninterrupted
 /// barrier; a release, a lapsed lease, a second writer joining or a
 /// re-activation all change it.
@@ -122,10 +123,11 @@ pub(crate) async fn quiesce(
 	}
 
 	let live = factory.live_writes();
-	// Re-issuing while one is armed does not arm a second one: it waits through
-	// the armed activation's own drain and answers its token — re-arming would
-	// replace the token a reader of continuity holds, and skipping the drain
-	// would answer before the writes older than the barrier have settled. The
+	// Re-issuing while one is armed does not arm a second one: it renews the
+	// armed activation's lease under its own token, waits through its drain and
+	// answers the token — re-arming would replace the token a reader of
+	// continuity holds, and skipping the drain would answer before the writes
+	// older than the barrier have settled. The
 	// check-and-arm is serialised inside, so concurrent activations cannot
 	// advance the epoch twice over one barrier.
 	let token = live.arm_quiesce(lease, now_ms);

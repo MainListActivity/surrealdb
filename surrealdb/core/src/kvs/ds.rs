@@ -4618,6 +4618,11 @@ impl Datastore {
 	) -> Result<()> {
 		// A node whose heartbeat has lapsed refuses its own writes until a heartbeat commits.
 		txn.exempt_from_write_fence();
+		// The heartbeat and its release record live in the cluster keyspace outside every
+		// database: no logical export reads them, so a write quiescence — which holds long
+		// enough that refusing heartbeats would lapse the write fence above and flood the
+		// release with retryable conflicts — does not cover them either.
+		txn.exempt_from_quiesce();
 		if replace {
 			txn.replace_key(key, node).await?;
 		} else {
