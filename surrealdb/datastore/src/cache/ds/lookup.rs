@@ -29,6 +29,9 @@ pub enum Lookup<'a> {
 	/// A cache key for the value shapes a table's online B-tree indexes have
 	/// stored, under one catalog version
 	Ish(NamespaceId, DatabaseId, &'a str, Uuid),
+	/// A cache key for one table's generation ring and row layouts, under one
+	/// catalog version
+	Layouts(NamespaceId, DatabaseId, &'a str, Uuid),
 }
 
 impl Equivalent<Key> for Lookup<'_> {
@@ -46,6 +49,7 @@ impl Equivalent<Key> for Lookup<'_> {
 			(Self::Ixs(la, lb, lc, ld), Key::Ixs(ka, kb, kc, kd)) => la == ka && lb == kb && lc == kc && ld == kd,
 			(Self::Lvs(la, lb, lc, ld), Key::Lvs(ka, kb, kc, kd)) => la == ka && lb == kb && lc == kc && ld == kd,
 			(Self::Ish(la, lb, lc, ld), Key::Ish(ka, kb, kc, kd)) => la == ka && lb == kb && lc == kc && ld == kd,
+			(Self::Layouts(la, lb, lc, ld), Key::Layouts(ka, kb, kc, kd)) => la == ka && lb == kb && lc == kc && ld == kd,
 			_ => false,
 		}
 	}

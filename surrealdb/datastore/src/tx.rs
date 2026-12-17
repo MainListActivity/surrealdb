@@ -10203,6 +10203,34 @@ impl Transaction {
 				return Ok(layouts);
 			}
 		}
+		// The multi-writer reading names no epoch, but the layouts a table
+		// holds are a function of its catalog version: every write of the
+		// table's `!lg` or `!mi` keys stamps a fresh version in the same
+		// transaction, so the entry another transaction of this node read
+		// under the version this transaction reads is the answer here. A
+		// transaction that has itself written the table's layouts reads the
+		// version it minted, which nothing has cached under, and loads
+		// through itself, seeing its own writes; the entry it then keeps is
+		// keyed by a version no other transaction can read before this one
+		// commits, and none ever reads if it rolls back. A table no catalog
+		// write has stamped has no version to validate an entry against, and
+		// is read through the transaction every time.
+		if version.is_none()
+			&& self.epoch_catalog().is_none()
+			&& let Some(ds_cache) = self.triggers.ds_cache()
+			&& let Some(catalog_version) = self.catalog_version(ns, db, tb).await?
+		{
+			let lookup = crate::cache::ds::Lookup::Layouts(ns, db, tb.as_str(), catalog_version);
+			if let Some(entry) = ds_cache.get(&lookup) {
+				let layouts = entry.try_into_layouts()?;
+				self.catalog_reads.answered(crate::catalog_reads::CatalogRead::Table(ns, db, tb));
+				self.memoise_layouts(Arc::clone(&layouts), None);
+				return Ok(layouts);
+			}
+			let layouts = self.reload_table_layouts(ns, db, tb, version).await?;
+			ds_cache.insert(lookup, crate::cache::ds::Entry::Layouts(Arc::clone(&layouts)));
+			return Ok(layouts);
+		}
 		let layouts = self.reload_table_layouts(ns, db, tb, version).await?;
 		if version.is_none() && self.epoch_catalog().is_some() {
 			self.keep_for_epoch(

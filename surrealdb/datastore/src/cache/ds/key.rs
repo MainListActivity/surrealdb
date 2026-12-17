@@ -28,6 +28,9 @@ pub enum Key {
 	/// A cache key for the value shapes a table's online B-tree indexes have
 	/// stored, under one catalog version
 	Ish(NamespaceId, DatabaseId, String, Uuid),
+	/// A cache key for one table's generation ring and row layouts, under one
+	/// catalog version
+	Layouts(NamespaceId, DatabaseId, String, Uuid),
 }
 
 impl<'a> From<Lookup<'a>> for Key {
@@ -44,6 +47,7 @@ impl<'a> From<Lookup<'a>> for Key {
 			Lookup::Ixs(a, b, c, d) => Key::Ixs(a, b, c.to_string(), d),
 			Lookup::Lvs(a, b, c, d) => Key::Lvs(a, b, c.to_string(), d),
 			Lookup::Ish(a, b, c, d) => Key::Ish(a, b, c.to_string(), d),
+			Lookup::Layouts(a, b, c, d) => Key::Layouts(a, b, c.to_string(), d),
 		}
 	}
 }

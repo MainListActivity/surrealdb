@@ -5,6 +5,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 #[cfg(feature = "jwks")]
 use jsonwebtoken::jwk::JwkSet;
+use surrealdb_catalog::TableLayouts;
 
 use super::catalog::TableSnapshot;
 use super::function::FunctionSnapshot;
@@ -50,6 +51,9 @@ pub enum Entry {
 	/// The value shapes a table's online B-tree indexes have stored, as of one
 	/// catalog version.
 	Ish(TableIndexShapes),
+	/// A table's generation ring and the row layouts of its generations, as of
+	/// one catalog version.
+	Layouts(Arc<TableLayouts>),
 }
 
 impl Entry {
@@ -138,6 +142,16 @@ impl Entry {
 			Ok(v)
 		} else {
 			fail!("Unable to convert type into Entry::Ish")
+		}
+	}
+	/// Converts this cache entry into a [`TableLayouts`].
+	/// Fails with a typed internal error if called on a cache entry that is not
+	/// [`Entry::Layouts`].
+	pub fn try_into_layouts(self) -> Result<Arc<TableLayouts>> {
+		if let Entry::Layouts(v) = self {
+			Ok(v)
+		} else {
+			fail!("Unable to convert type into Entry::Layouts")
 		}
 	}
 }

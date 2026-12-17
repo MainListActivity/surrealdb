@@ -477,6 +477,11 @@ pub struct CommitTriggers {
 	/// The catalog definitions read under each catalog epoch
 	/// ([`crate::cache::epoch`]).
 	pub(crate) epoch_catalog: crate::cache::epoch::EpochCatalog,
+	/// The datastore-wide cache entries valid under a catalog version, set by
+	/// the datastore once it has built its cache. Transactions reach it
+	/// through their triggers for the reads the multi-writer reading cannot
+	/// answer from a catalog epoch.
+	ds_cache: std::sync::OnceLock<std::sync::Arc<crate::cache::ds::DatastoreCache>>,
 	/// The fences between DiskANN pending-state guard arming and stepping.
 	pub(crate) pending_guard_fences: PendingGuardFences,
 	/// Async event processing, notified when a commit queues events.
@@ -596,6 +601,17 @@ pub type BeforeCommitHook =
 impl CommitTriggers {
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// Wire the datastore-wide cache the transactions of this datastore share.
+	/// Called once when the datastore is built; later calls are no-ops.
+	pub fn set_ds_cache(&self, cache: std::sync::Arc<crate::cache::ds::DatastoreCache>) {
+		let _ = self.ds_cache.set(cache);
+	}
+
+	/// The datastore-wide cache, where the datastore has wired it.
+	pub(crate) fn ds_cache(&self) -> Option<&std::sync::Arc<crate::cache::ds::DatastoreCache>> {
+		self.ds_cache.get()
 	}
 
 	/// Count one commit that queued async events, after the commit.

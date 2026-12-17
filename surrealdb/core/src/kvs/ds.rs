@@ -2028,6 +2028,8 @@ impl Datastore {
 		// One registry per datastore, shared by the executor and by the index
 		// builder, so a build resolves the same names a query does.
 		let function_registry = Arc::new(FunctionRegistry::with_builtins());
+		let cache = Arc::new(DatastoreCache::new(self.config.datastore.datastore_cache_size));
+		self.triggers.set_ds_cache(std::sync::Arc::clone(&cache));
 		Self {
 			shutdown: CancellationToken::new(),
 			maintenance: parking_lot::Mutex::new(MaintenanceDriver::Undriven),
@@ -2089,7 +2091,7 @@ impl Datastore {
 			removal_holds_seen: Default::default(),
 			#[cfg(storage)]
 			temporary_directory: self.temporary_directory,
-			cache: Arc::new(DatastoreCache::new(self.config.datastore.datastore_cache_size)),
+			cache,
 			index_walk_cache: Arc::new(DatastoreCache::new(INDEX_WALK_CACHE_SIZE)),
 			#[cfg(all(feature = "graphql", not(target_family = "wasm")))]
 			graphql_schema_cache: crate::graphql::cache::GraphQLSchemaCache::default(),
@@ -2170,6 +2172,8 @@ impl Datastore {
 	pub fn fork_for_test_with_node_id(&self, id: Uuid) -> Self {
 		let transaction_factory = self.transaction_factory.clone();
 		let function_registry = Arc::new(FunctionRegistry::with_builtins());
+		let cache = Arc::new(DatastoreCache::new(self.config.datastore.datastore_cache_size));
+		self.triggers.set_ds_cache(std::sync::Arc::clone(&cache));
 		Self {
 			// A fork is unshared, so it carries no maintenance tasks.
 			shutdown: CancellationToken::new(),
@@ -2232,7 +2236,7 @@ impl Datastore {
 			removal_holds_seen: Default::default(),
 			#[cfg(storage)]
 			temporary_directory: self.temporary_directory.clone(),
-			cache: Arc::new(DatastoreCache::new(self.config.datastore.datastore_cache_size)),
+			cache,
 			index_walk_cache: Arc::new(DatastoreCache::new(INDEX_WALK_CACHE_SIZE)),
 			#[cfg(all(feature = "graphql", not(target_family = "wasm")))]
 			graphql_schema_cache: crate::graphql::cache::GraphQLSchemaCache::default(),
@@ -2281,6 +2285,7 @@ impl Datastore {
 			IndexBuilder::new(transaction_factory.clone(), self.index_builder.spawner());
 		fork.sequences = Sequences::new(transaction_factory.clone(), id);
 		fork.transaction_factory = transaction_factory;
+		triggers.set_ds_cache(std::sync::Arc::clone(&fork.cache));
 		fork.triggers = triggers;
 		fork
 	}
@@ -2299,6 +2304,7 @@ impl Datastore {
 			IndexBuilder::new(transaction_factory.clone(), self.index_builder.spawner());
 		fork.sequences = Sequences::new(transaction_factory.clone(), id);
 		fork.transaction_factory = transaction_factory;
+		triggers.set_ds_cache(std::sync::Arc::clone(&fork.cache));
 		fork.triggers = triggers;
 		fork
 	}
