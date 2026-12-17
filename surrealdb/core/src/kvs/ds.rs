@@ -19661,15 +19661,6 @@ pub(crate) mod test {
 	/// candidate it found so and reports the lease elsewhere, so the former
 	/// holder does not adopt builds alongside the new one; the candidates it
 	/// did not check go back to its walk, which reaches them first.
-	// Quarantined: the multi-node lease handoff this drives reads the lease
-	// through the same transaction protocols the catalog reads use, and the
-	// reading node does not observe the other node's committed lease write.
-	// The failure predates the v2 catalog-mode line (the involved files are
-	// identical to the production e9593fb line, where the full suite never
-	// ran in the candidate pipeline) and belongs to the multi-writer catalog
-	// visibility work: a lease verdict read under a sole-writer cache
-	// contract is exactly the staleness that work removes. Restore with it.
-	#[ignore]
 	#[test_log::test(tokio::test)]
 	async fn a_resume_pass_stops_at_a_lease_another_node_took() -> Result<()> {
 		let (ds, session) = new_index_compaction_test_ds().await?;
@@ -19679,6 +19670,32 @@ pub(crate) mod test {
 			"DEFINE TABLE t SCHEMALESS; DEFINE INDEX a ON t FIELDS a; DEFINE INDEX b ON t FIELDS b;",
 		)
 		.await?;
+		// The precheck skips a candidate whose durable build state needs no
+		// resume before the lease is ever consulted, so the lease verdict is
+		// only reachable for indexes the scan could act on: strand both in
+		// the building phase, as a crashed owner's pass leaves them.
+		for index in ["a", "b"] {
+			let ikb = index_key_base(&ds, "t", index).await?;
+			let stalled = crate::kvs::index::IndexBuildState {
+				generation: 1,
+				phase: crate::kvs::index::IndexBuildPhase::Building,
+				owner: Some(Uuid::new_v4()),
+				next_ticket: 0,
+				initial_complete: false,
+				updated_at: Utc::now(),
+				owner_heartbeat_at: Some(Utc::now()),
+				error: None,
+				report_status: None,
+				initial: Some(0),
+				updated: None,
+				pending: None,
+				initial_cursor: None,
+				basis: None,
+			};
+			let txn = ds.transaction(Write).await?;
+			catch!(txn, txn.set_key(&ikb.new_bs_key(), &stalled).await);
+			txn.commit().await?;
+		}
 		let mut walk = IndexWalk::default();
 		let page = ds.resume_page(&mut walk).await?;
 		let names = |page: &[WalkedIndex]| -> Vec<String> {
