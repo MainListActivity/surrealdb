@@ -495,7 +495,6 @@ impl Ddl<'_, '_> {
 				value,
 			});
 		}
-		self.store(StoreInstr::ClearCache);
 		self.answer_none()
 	}
 

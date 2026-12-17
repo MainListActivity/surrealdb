@@ -1,6 +1,14 @@
 use anyhow::Result;
-use clap::Args;
-use surrealdb_core::kvs::TransactionBuilderFactory;
+use clap::{Args, ValueEnum};
+use surrealdb_core::kvs::{Datastore, TransactionBuilderFactory};
+
+#[derive(Clone, Debug, ValueEnum)]
+enum LiveQueryRepairMode {
+	/// Report durable live queries owned by absent or archived nodes without changing them.
+	DryRun,
+	/// Remove the durable live queries reported by `dry-run`.
+	Apply,
+}
 
 #[derive(Args, Debug)]
 pub struct FixCommandArguments {
@@ -8,17 +16,34 @@ pub struct FixCommandArguments {
 	#[arg(env = "SURREAL_PATH", index = 1)]
 	#[arg(default_value = "memory")]
 	path: String,
+	#[arg(
+		long = "live-queries",
+		value_enum,
+		help = "Repair durable live queries owned by dead nodes"
+	)]
+	live_queries: Option<LiveQueryRepairMode>,
 }
 
-/// Validate the datastore path for the `fix` subcommand.
-///
-/// Only the `TransactionBuilderFactory` bound is required here because this
-/// command does not need to start the HTTP server or build routes.
+/// Repair durable state whose format is current but whose indexes or ownership
+/// rows were left inconsistent by a historical failure.
 pub async fn init<F: TransactionBuilderFactory>(
 	composer: F,
 	args: FixCommandArguments,
 ) -> Result<()> {
-	// All ok
 	composer.path_valid(&args.path)?;
-	Err(anyhow::anyhow!("Fix is not implemented"))
+	let Some(mode) = args.live_queries else {
+		return Err(anyhow::anyhow!(
+			"no repair selected; pass --live-queries dry-run, inspect the report, then pass --live-queries apply"
+		));
+	};
+	let datastore = Datastore::builder()
+		.without_maintenance_tasks()
+		.without_startup_transactions()
+		.build_with_factory_path(&args.path, composer)
+		.await?;
+	let apply = matches!(mode, LiveQueryRepairMode::Apply);
+	let report = datastore.repair_dead_live_queries(apply).await?;
+	println!("{}", serde_json::to_string_pretty(&report)?);
+	datastore.shutdown().await?;
+	Ok(())
 }

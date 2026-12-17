@@ -219,7 +219,7 @@ else
 fi
 
 # ---------- 阶段 3: 编译（amd64 原生 + arm64 交叉）----------
-FEATURES="jwks,cjk,storage-rocksdb,storage-tikv"
+FEATURES="allocator,jwks,cjk,storage-rocksdb,storage-tikv"
 build_arch() {
   local target="$1" platform="$2"
   local out="$CARGO_TARGET_DIR/$target/release-thin/surreal"
@@ -442,6 +442,38 @@ PYEOF2
 )"
 log "镜像 index digest: $IMAGE_DIGEST"
 
+# 三值身份并列落盘：多架构索引 digest、每架构 manifest digest、每架构 config/image ID。
+# 主机按 digest 引用时 podman prune 可能删掉无标签镜像；恢复或核验时这三个值不能混用。
+python3 - "$OUTER_INDEX" "$WORKDIR/oci-extract" "$IMAGE_DIGEST" "$ARTIFACTS/native-quota-image.identity.json" <<'PYID' || die "镜像身份提取失败"
+import json, sys
+outer_path, extract, index_digest, output = sys.argv[1:]
+outer = json.load(open(outer_path))
+top = outer['manifests'][0]
+assert top['digest'] == index_digest, 'outer index digest drifted'
+blob = top['digest'].split(':', 1)[1]
+inner = json.load(open(f"{extract}/blobs/sha256/{blob}"))
+platforms = {}
+for entry in inner['manifests']:
+    platform = entry.get('platform') or {}
+    if platform.get('os') != 'linux' or platform.get('architecture') not in {'amd64', 'arm64'}:
+        continue
+    arch = platform['architecture']
+    manifest_digest = entry['digest']
+    manifest_blob = manifest_digest.split(':', 1)[1]
+    manifest = json.load(open(f"{extract}/blobs/sha256/{manifest_blob}"))
+    config_digest = manifest['config']['digest']
+    assert config_digest.startswith('sha256:') and len(config_digest) == 71
+    platforms[arch] = {
+        'manifest_digest': manifest_digest,
+        'config_digest': config_digest,
+        'image_id': config_digest.split(':', 1)[1],
+    }
+assert set(platforms) == {'amd64', 'arm64'}, platforms.keys()
+with open(output, 'w') as f:
+    json.dump({'index_digest': index_digest, 'platforms': platforms}, f, indent=2, sort_keys=True)
+    f.write('\n')
+PYID
+
 # ---------- 阶段 6: qemu 冒烟（能力认证） ----------
 if [ ! -f "$WORKDIR/smoke.done" ]; then
   log "阶段 6: 镜像冒烟（arm64 经 qemu——并发内存序保真未证，如实记录）"
@@ -611,6 +643,7 @@ EOF
     --sbom native-quota-image.spdx.json \
     --provenance native-quota-image.provenance.intoto.jsonl \
     --image-index native-quota-image.index.json \
+    --image-identity native-quota-image.identity.json \
     --vulnerability-report native-quota-image.vulnerabilities.json \
     --image-signature-verification image-signature-verification.json \
     --git-sha "$GIT_SHA" \
@@ -644,7 +677,7 @@ done
 # QA 日志打包
 cd "$QA" && tar -zcf "$ARTIFACTS/qa-logs.tar.gz" . && cd - >/dev/null
 
-echo "{\"git_sha\": \"$GIT_SHA\", \"storage_backend\": \"tikv\", \"toolchain\": \"$(cd "$SRC" && rustc --version 2>/dev/null || echo unknown)\", \"image_digest\": \"$IMAGE_DIGEST\"}" \
+echo "{\"git_sha\": \"$GIT_SHA\", \"storage_backend\": \"tikv\", \"build_features\": \"$FEATURES\", \"toolchain\": \"$(cd "$SRC" && rustc --version 2>/dev/null || echo unknown)\", \"image_digest\": \"$IMAGE_DIGEST\"}" \
   > "$ARTIFACTS/build-identity.json"
 
 # SHA256SUMS：覆盖除自身外的全部 Release 资产；dot 闸①要求每个下载物都能核摘要。
@@ -654,6 +687,7 @@ echo "{\"git_sha\": \"$GIT_SHA\", \"storage_backend\": \"tikv\", \"toolchain\": 
   EVIDENCE-LEVELS.md \
   image-signature-verification.json \
   native-quota-capabilities.json \
+  native-quota-image.identity.json \
   native-quota-image.oci.tar \
   native-quota-image.provenance.intoto.jsonl \
   native-quota-image.spdx.json \
@@ -677,11 +711,15 @@ if [ "$SKIP_UPLOAD" = "0" ]; then
   if gh release view "$RELEASE_TAG" --repo MainListActivity/surrealdb >/dev/null 2>&1; then
     die "release $RELEASE_TAG 已存在——不可覆盖，请人工处置"
   fi
+  gh api "repos/MainListActivity/surrealdb/commits/$GIT_SHA" >/dev/null 2>&1 \
+    || die "提交 $GIT_SHA 尚未推到远端——release 不能指向错误 main 提交"
   ( cd "$ARTIFACTS" && gh release create "$RELEASE_TAG" \
       --repo MainListActivity/surrealdb \
       --draft \
+      --target "$GIT_SHA" \
       --title "native-quota candidate $GIT_SHA (local pipeline)" \
       --notes "Local-pipeline candidate. 证据等级见 EVIDENCE-LEVELS.md。无 keyless 签名、无 SLSA provenance（如实缺席）。storage_backend=tikv。" \
+      native-quota-image.identity.json \
       native-quota-image.oci.tar \
       SHA256SUMS \
       native-quota-release-candidate.json \

@@ -19,6 +19,7 @@ use crate::key::schema::{
 	TablePrefix,
 };
 use crate::key::{KVSubspace, KVValue, Key, RawRange, Resumable, TypedRange};
+use crate::kvs::cache::ds::{DatastoreCache, Entry, Lookup};
 use crate::kvs::{Direction, NORMAL_BATCH_SIZE, Transaction};
 
 /// One step of a walk over the catalog.
@@ -133,14 +134,16 @@ impl CatalogWalk {
 /// the namespaces and databases, so a step reads at most a page of each level
 /// it moves through. An index pending removal is passed rather than reached:
 /// the tombstone reaper clears it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct IndexWalk {
 	/// The walk over the databases.
 	databases: CatalogWalk,
 	/// The database the walk is in and the scan of its table list.
 	tables: Option<(WalkedDatabase, ListScan<StoredTableDefinition>)>,
 	/// The table the walk is in, by id, and the scan of its index list.
-	indexes: Option<(TableId, ListScan<StoredIndexDefinition>)>,
+	indexes: Option<(TableId, IndexScan)>,
+	/// The datastore-wide index-definition cache shared between catalog sweeps.
+	cache: Option<Arc<DatastoreCache>>,
 	/// Indexes the walk reached that were given back to it, reached again
 	/// ahead of the scans in the order they were given.
 	given_back: VecDeque<WalkedIndex>,
@@ -171,7 +174,119 @@ pub(crate) struct WalkedIndex {
 	pub(crate) index: IndexDefinition,
 }
 
+type IndexWalkCacheKey = (String, uuid::Uuid);
+type IndexWalkCacheEntry = Arc<[IndexDefinition]>;
+type IndexScanFinish = (usize, Option<(IndexWalkCacheKey, IndexWalkCacheEntry)>);
+
+#[derive(Clone, Debug)]
+enum IndexScan {
+	/// A scan of the table's index-definition range. Its decoded entries are
+	/// collected so the unchanged table costs no scan on a later catalog walk.
+	Store {
+		scan: ListScan<StoredIndexDefinition>,
+		collected: Vec<IndexDefinition>,
+		cache_key: IndexWalkCacheKey,
+	},
+	/// Definitions already shared through the datastore cache, walked in place.
+	Cached {
+		indexes: Arc<[IndexDefinition]>,
+		next: usize,
+	},
+}
+
+impl IndexScan {
+	fn store(range: TypedRange<StoredIndexDefinition>, cache_key: IndexWalkCacheKey) -> Self {
+		Self::Store {
+			scan: ListScan::new(range),
+			collected: Vec::new(),
+			cache_key,
+		}
+	}
+
+	async fn next(&mut self, txn: &Transaction) -> Result<Option<Step<IndexDefinition>>> {
+		match self {
+			Self::Store {
+				scan,
+				collected,
+				..
+			} => match scan.next(txn).await? {
+				Some(Step::Reached(ix)) => {
+					let ix = IndexDefinition::from_stored(&ix)?;
+					collected.push(ix.clone());
+					Ok(Some(Step::Reached(ix)))
+				}
+				Some(Step::Passed) => Ok(Some(Step::Passed)),
+				None => Ok(None),
+			},
+			Self::Cached {
+				indexes,
+				next,
+			} => {
+				let Some(ix) = indexes.get(*next) else {
+					return Ok(None);
+				};
+				*next += 1;
+				Ok(Some(Step::Reached(ix.clone())))
+			}
+		}
+	}
+
+	/// The entries skipped by a store scan because a newer release wrote them.
+	/// A table with such an entry is never cached: caching only definitions this
+	/// release read would make a later walk skip the hidden one silently.
+	fn finish(self) -> IndexScanFinish {
+		match self {
+			Self::Store {
+				mut scan,
+				collected,
+				cache_key,
+			} => {
+				let refused = scan.take_refused();
+				(refused, (refused == 0).then(|| (cache_key, Arc::from(collected))))
+			}
+			Self::Cached {
+				..
+			} => (0, None),
+		}
+	}
+
+	fn take_refused(&mut self) -> usize {
+		match self {
+			Self::Store {
+				scan,
+				..
+			} => scan.take_refused(),
+			Self::Cached {
+				..
+			} => 0,
+		}
+	}
+
+	fn has_more(&self) -> bool {
+		match self {
+			Self::Store {
+				scan,
+				..
+			} => scan.has_more(),
+			Self::Cached {
+				indexes,
+				next,
+			} => *next < indexes.len(),
+		}
+	}
+}
+
 impl IndexWalk {
+	/// A catalog walk that shares unchanged per-table index-definition reads
+	/// through `cache`. The key includes the table's transactional cache stamp,
+	/// so any committed index DDL makes the next walk load the table afresh.
+	pub(crate) fn with_cache(cache: Arc<DatastoreCache>) -> Self {
+		Self {
+			cache: Some(cache),
+			..Self::default()
+		}
+	}
+
 	/// The next step of the walk: the next index of the catalog; the
 	/// namespace, database or table entered to reach one, or an index pending
 	/// removal passed; or `None` once the walk has passed them all. Reads
@@ -196,11 +311,25 @@ impl IndexWalk {
 						ns: database.ns,
 						db: database.db,
 						tb: *tb,
-						index: IndexDefinition::from_stored(&ix)?,
+						index: ix,
 					})));
 				}
 				Some(Step::Passed) => return Ok(Some(Step::Passed)),
 				None => {}
+			}
+		}
+		if self.indexes.as_ref().is_some_and(|(_, ixs)| !ixs.has_more())
+			&& let Some((_, scan)) = self.indexes.take()
+		{
+			let (refused, cacheable) = scan.finish();
+			self.refused += refused;
+			if let (Some(cache), Some(((table, stamp), indexes))) = (&self.cache, cacheable)
+				&& let Some((database, _)) = &self.tables
+			{
+				cache.insert(
+					Lookup::Ixs(database.ns, database.db, &table, stamp),
+					Entry::Ixs(indexes),
+				);
 			}
 		}
 		// The table in hand, if any, has no index left: enter the next table
@@ -208,15 +337,23 @@ impl IndexWalk {
 		if let Some((database, tbs)) = &mut self.tables {
 			match tbs.next(txn).await? {
 				Some(Step::Reached(tb)) => {
+					let cache_key = (tb.name.as_str().to_owned(), tb.cache_indexes_ts);
 					let name = TableName::from(tb.name);
-					let ixs = ListScan::new(
-						IndexDefPrefix {
-							ns: database.ns,
-							db: database.db,
-							tb: Cow::Borrowed(&name),
-						}
-						.range()?,
-					);
+					let range = IndexDefPrefix {
+						ns: database.ns,
+						db: database.db,
+						tb: Cow::Borrowed(&name),
+					}
+					.range()?;
+					let ixs = match self.cache.as_ref().and_then(|cache| {
+						cache.get(&Lookup::Ixs(database.ns, database.db, &cache_key.0, cache_key.1))
+					}) {
+						Some(entry) => IndexScan::Cached {
+							indexes: entry.try_into_ixs()?,
+							next: 0,
+						},
+						None => IndexScan::store(range, cache_key),
+					};
 					if let Some((_, passed)) = &mut self.indexes {
 						self.refused += passed.take_refused();
 					}
@@ -834,6 +971,62 @@ mod tests {
 		assert_eq!(steps, page + 4, "a step per level entered and per index reached");
 		assert!(!walk.has_more());
 		txn.cancel().await?;
+		Ok(())
+	}
+
+	async fn cached_walked_indexes(
+		ds: &Datastore,
+		cache: &Arc<DatastoreCache>,
+	) -> Result<Vec<String>> {
+		let txn = ds.transaction(Read).await?;
+		let mut walk = IndexWalk::with_cache(Arc::clone(cache));
+		let mut indexes = Vec::new();
+		while let Some(step) = walk.next(&txn).await? {
+			if let Step::Reached(index) = step {
+				indexes.push(format!("{}/{}", index.index.table_name, index.index.name));
+			}
+		}
+		txn.cancel().await?;
+		indexes.sort();
+		Ok(indexes)
+	}
+
+	/// A cached walk returns the same indexes as the scan that warmed it, and
+	/// the table's transactional index-cache stamp makes committed index DDL
+	/// visible to the next walk.
+	#[tokio::test]
+	async fn a_cached_index_walk_is_equivalent_and_invalidates_on_index_ddl() -> Result<()> {
+		let ds = Datastore::new("memory").await?;
+		let owner = Session::owner().with_ns("test").with_db("test");
+		for res in ds.execute("DEFINE NAMESPACE test", &Session::owner(), None).await? {
+			res.result?;
+		}
+		for res in ds
+			.execute(
+				"DEFINE DATABASE test; DEFINE TABLE tb; DEFINE INDEX one ON tb FIELDS f;",
+				&owner,
+				None,
+			)
+			.await?
+		{
+			res.result?;
+		}
+		let cache = Arc::new(DatastoreCache::new(64));
+
+		let first = cached_walked_indexes(&ds, &cache).await?;
+		let second = cached_walked_indexes(&ds, &cache).await?;
+		assert_eq!(first, vec!["tb/one"]);
+		assert_eq!(second, first);
+
+		for res in ds.execute("DEFINE INDEX two ON tb FIELDS g;", &owner, None).await? {
+			res.result?;
+		}
+		assert_eq!(cached_walked_indexes(&ds, &cache).await?, vec!["tb/one", "tb/two"]);
+
+		for res in ds.execute("REMOVE INDEX one ON tb;", &owner, None).await? {
+			res.result?;
+		}
+		assert_eq!(cached_walked_indexes(&ds, &cache).await?, vec!["tb/two"]);
 		Ok(())
 	}
 }

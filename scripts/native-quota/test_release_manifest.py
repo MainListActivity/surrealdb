@@ -50,6 +50,18 @@ class ReleaseManifestTests(unittest.TestCase):
                     "amd64": "sha256:" + "c" * 64,
                     "arm64": "sha256:" + "d" * 64,
                 },
+                "platforms": {
+                    "amd64": {
+                        "manifest_digest": "sha256:" + "c" * 64,
+                        "config_digest": "sha256:" + "e" * 64,
+                        "image_id": "e" * 64,
+                    },
+                    "arm64": {
+                        "manifest_digest": "sha256:" + "d" * 64,
+                        "config_digest": "sha256:" + "f" * 64,
+                        "image_id": "f" * 64,
+                    },
+                },
                 "labels": {
                     **self.compatibility["oci_labels"],
                     "org.opencontainers.image.revision": self.sha,
@@ -79,6 +91,7 @@ class ReleaseManifestTests(unittest.TestCase):
                 "sbom": {"sha256": "4" * 64},
                 "provenance": {"sha256": "5" * 64},
                 "image_index": {"sha256": "7" * 64},
+                "image_identity": {"sha256": "8" * 64},
                 "vulnerability_report": {"sha256": "6" * 64},
                 "required_attestations": self.compatibility["release_supply_chain"][
                     "required_attestations"

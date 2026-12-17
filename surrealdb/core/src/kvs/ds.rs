@@ -32,6 +32,7 @@ use surrealdb_datastore::out_of_line::OutOfLine;
 use surrealdb_datastore::triggers::CommitTriggers;
 use surrealdb_datastore::values::event_queue::AsyncEventRecord;
 use surrealdb_datastore::values::graph::GraphFoldScope;
+use surrealdb_datastore::values::index_build::{IndexBuildPhase, IndexBuildState};
 use surrealdb_datastore::{FeatureLevelCell, FeatureLevelState, ReadRequest};
 use surrealdb_expr::parser::Query as Ast;
 use surrealdb_kvs::TransactionType::*;
@@ -103,11 +104,11 @@ use crate::idx::trees::hnsw::index::HnswCompactionOutcome;
 use crate::idx::trees::store::IndexStores;
 use crate::key::reclaim::{Expunge, ReclaimKind, ReclaimState};
 use crate::key::schema::{
-	BootstrapKey, DbRoot, DocKeyPrefix, DocLookupIdentityPrefix, DocLookupPrefix, DocPendingPrefix,
-	EventQueuePrefix, FeatureLevelKey, GraphFoldDirPrefix, GraphFoldKey, GraphFoldPrefix, IdxRoot,
-	IndexCompactionIxPrefix, IndexCompactionKey, IndexCompactionPrefix, MigrationKey,
-	MigrationPrefix, NodeDrainHeartbeatKey, NodeEventQueueKey, NodeEventQueuePrefix, NodeKey,
-	NodeLiveQueryKey, NodeLiveQueryPrefix, NodePrefix, NodeReleaseKey, NodeReleasePrefix,
+	BootstrapKey, BuildStateKey, DbRoot, DocKeyPrefix, DocLookupIdentityPrefix, DocLookupPrefix,
+	DocPendingPrefix, EventQueuePrefix, FeatureLevelKey, GraphFoldDirPrefix, GraphFoldKey,
+	GraphFoldPrefix, IdxRoot, IndexCompactionIxPrefix, IndexCompactionKey, IndexCompactionPrefix,
+	MigrationKey, MigrationPrefix, NodeDrainHeartbeatKey, NodeEventQueueKey, NodeEventQueuePrefix,
+	NodeKey, NodeLiveQueryKey, NodeLiveQueryPrefix, NodePrefix, NodeReleaseKey, NodeReleasePrefix,
 	NodeStatePrefix, NodeStateRoot, NsRoot, ReclaimKey, ReclaimPrefix, RootUserPrefix, SessionKey,
 	SessionPrefix, StorageVersionKey, SubscriptionKey, VersionHistoryPrefix, VersionKey,
 };
@@ -179,6 +180,12 @@ pub use config::LiveQueryEngine;
 pub(crate) use doc_ids_reclaim::{DocIdsReclaimPending, DocIdsReclaimStep};
 
 const TARGET: &str = "surrealdb::core::kvs::ds";
+
+/// Tables whose compiled index lists the maintenance catalog walks may hold at once.
+/// This cache is separate from the document cache: a cyclic sweep of a large
+/// catalog must not evict the schema entries hot writes are using, and hot
+/// writes must not evict the sweep's own working set.
+const INDEX_WALK_CACHE_SIZE: usize = 16_384;
 
 /// How long a node commits nothing under its writer leases on an index
 /// before it releases them ([`Datastore::release_idle_writer_leases`]).
@@ -1093,6 +1100,8 @@ pub struct Datastore {
 	index_stores: IndexStores,
 	// The cross transaction cache
 	cache: Arc<DatastoreCache>,
+	/// Compiled per-table index lists shared by the maintenance catalog walks.
+	index_walk_cache: Arc<DatastoreCache>,
 	/// Cache of generated GraphQL schemas, shared across every transport that
 	/// serves GraphQL: the HTTP `/graphql` route, GraphQL-over-WebSocket
 	/// subscriptions, the `graphql` RPC method, and the MCP `graphql` tool.
@@ -2081,6 +2090,7 @@ impl Datastore {
 			#[cfg(storage)]
 			temporary_directory: self.temporary_directory,
 			cache: Arc::new(DatastoreCache::new(self.config.datastore.datastore_cache_size)),
+			index_walk_cache: Arc::new(DatastoreCache::new(INDEX_WALK_CACHE_SIZE)),
 			#[cfg(all(feature = "graphql", not(target_family = "wasm")))]
 			graphql_schema_cache: crate::graphql::cache::GraphQLSchemaCache::default(),
 			function_registry,
@@ -2201,6 +2211,7 @@ impl Datastore {
 			#[cfg(storage)]
 			temporary_directory: self.temporary_directory.clone(),
 			cache: Arc::new(DatastoreCache::new(self.config.datastore.datastore_cache_size)),
+			index_walk_cache: Arc::new(DatastoreCache::new(INDEX_WALK_CACHE_SIZE)),
 			#[cfg(all(feature = "graphql", not(target_family = "wasm")))]
 			graphql_schema_cache: crate::graphql::cache::GraphQLSchemaCache::default(),
 			function_registry,
@@ -4398,6 +4409,13 @@ impl Datastore {
 		}
 		// Mark inactive nodes as archived
 		Self::retry("Expire nodes", || self.expire_nodes()).await?;
+		// Restore the node half of live-query registrations before node cleanup
+		// relies on it. The scan writes only the reverse rows registration itself
+		// uses; dead subscriptions are operator-removable through the repair command.
+		Self::retry("Validate live-query reverse indexes", || {
+			self.validate_live_query_reverse_indexes()
+		})
+		.await?;
 		// Remove archived nodes
 		Self::retry("Remove nodes", || self.remove_nodes()).await?;
 		// Everything ok
@@ -6066,6 +6084,27 @@ impl Datastore {
 		Ok(())
 	}
 
+	/// Validate and repair the reverse index of durable live-query registrations.
+	/// Registration writes the table row and its node row in one transaction, but
+	/// data written by historical versions can lack the node half. This restores
+	/// exactly those existing-format rows; it does not remove dead subscriptions.
+	pub async fn validate_live_query_reverse_indexes(
+		&self,
+	) -> Result<crate::lq::repair::LiveQueryRepairReport> {
+		crate::lq::repair::validate_reverse_indexes(self).await
+	}
+
+	/// Report durable live queries owned by absent or archived nodes, or remove
+	/// them when `apply` is true. Removal uses the existing table and node keys
+	/// and bumps the table's committed live-query cache stamp in the same
+	/// transaction, so writers stop matching the removed subscription.
+	pub async fn repair_dead_live_queries(
+		&self,
+		apply: bool,
+	) -> Result<crate::lq::repair::LiveQueryRepairReport> {
+		crate::lq::repair::repair_dead(self, apply).await
+	}
+
 	// --------------------------------------------------
 	// Changefeed functions
 	// --------------------------------------------------
@@ -6521,7 +6560,11 @@ impl Datastore {
 		// and put back only with catalog left, so a pass that reaches the end
 		// drops it and the next begins a walk over the catalog as it then
 		// stands.
-		let mut walk = self.resume_walk.lock().take().unwrap_or_default();
+		let mut walk = self
+			.resume_walk
+			.lock()
+			.take()
+			.unwrap_or_else(|| IndexWalk::with_cache(Arc::clone(&self.index_walk_cache)));
 		let page = self.resume_page(&mut walk).await?;
 		// An index whose definition, or whose table's, database's or
 		// namespace's, a newer release wrote is one this build cannot read,
@@ -6571,10 +6614,25 @@ impl Datastore {
 		// is taken up; `resume_stalled` adopts a build only while the catalog
 		// still holds the candidate's table and definition.
 		let index_builder = &self.index_builder;
+		let mut actionable = self.resume_candidates_actionable(&page, scope).await?.into_iter();
 		let mut candidates = page.into_iter();
 		// The candidate the lease was found lost on, unchecked.
 		let mut lost_on = None;
 		for candidate in candidates.by_ref() {
+			let Some(actionable) = actionable.next() else {
+				return Err(anyhow::anyhow!(
+					"index build precheck answered fewer states than candidates"
+				));
+			};
+			if !actionable {
+				trace!(
+					target: TARGET,
+					"Skipping stalled index build candidate '{}' on table '{}': durable state needs no resume",
+					candidate.index.name,
+					candidate.index.table_name
+				);
+				continue;
+			}
 			Self::ensure_not_cancelled(canceller)?;
 			#[cfg(test)]
 			if let Some(hook) = test::take_before_resume_candidate(self.id) {
@@ -6666,6 +6724,52 @@ impl Datastore {
 				}
 			}
 			Ok(page)
+		}
+		.await;
+		let _ = txn.cancel().await;
+		res
+	}
+
+	/// Whether each candidate's durable build state can make [`IndexBuilder::resume_stalled`]
+	/// act in this pass, batched into one multi-get. Missing state, `Error`, and an ownerless
+	/// `Online` state are exact no-ops there, so skipping them cannot drop a build this pass
+	/// owed. A state that changes concurrently is still rechecked by the takeover itself; a
+	/// build that becomes stranded only after this snapshot is reached on the next scan.
+	async fn resume_candidates_actionable(
+		&self,
+		candidates: &[WalkedIndex],
+		scope: ResumeScope,
+	) -> Result<Vec<bool>> {
+		if candidates.is_empty() {
+			return Ok(Vec::new());
+		}
+		let txn = self.transaction(Read).await?;
+		let res: Result<Vec<bool>> = async {
+			let keys = candidates
+				.iter()
+				.map(|candidate| BuildStateKey {
+					ns: candidate.ns,
+					db: candidate.db,
+					tb: Cow::Borrowed(&candidate.index.table_name),
+					ix: candidate.index.index_id,
+				})
+				.collect::<Vec<_>>();
+			let states = txn.getm_raw(keys, None).await?;
+			states
+				.into_iter()
+				.map(|state| {
+					let Some(state) = state else {
+						return Ok(false);
+					};
+					let state = IndexBuildState::kv_decode_value(&state, ())?;
+					Ok(match state.phase {
+						IndexBuildPhase::Error => false,
+						IndexBuildPhase::Online => state.owner.is_some(),
+						IndexBuildPhase::Building => scope != ResumeScope::ClosingOnly,
+						IndexBuildPhase::Closing => true,
+					})
+				})
+				.collect()
 		}
 		.await;
 		let _ = txn.cancel().await;
@@ -9619,7 +9723,9 @@ impl Datastore {
 				drain.sweep = DrainSweep::Done;
 				return Ok(Swept::Done);
 			}
-			drain.sweep = DrainSweep::Walking(Box::default());
+			drain.sweep = DrainSweep::Walking(Box::new(IndexWalk::with_cache(Arc::clone(
+				&dbs.index_walk_cache,
+			))));
 		}
 		let DrainSweep::Walking(walk) = &mut drain.sweep else {
 			return Ok(Swept::Done);
@@ -9860,7 +9966,11 @@ impl Datastore {
 	/// [`Self::is_index_build_state_key`] matches, again while [`IndexBuildsRun::more`] is set, and
 	/// after [`IndexBuildsRun::retry_after`].
 	pub async fn run_index_builds(&self, budget: usize) -> Result<IndexBuildsRun> {
-		let mut walk = self.build_walk.lock().take().unwrap_or_default();
+		let mut walk = self
+			.build_walk
+			.lock()
+			.take()
+			.unwrap_or_else(|| IndexWalk::with_cache(Arc::clone(&self.index_walk_cache)));
 		let run = self.run_index_builds_page(&mut walk, budget).await;
 		let unwalked = walk.has_more();
 		if unwalked {
@@ -21586,6 +21696,38 @@ pub(crate) mod test {
 		.map_err(|_| anyhow::anyhow!("concurrent shutdown deadlocked"))?;
 		first?;
 		second?;
+		Ok(())
+	}
+
+	/// Consecutive field DDL in one transaction plans against the definitions
+	/// written earlier in that transaction, including nested fields written
+	/// through the VM's generated catalog keys.
+	#[tokio::test]
+	async fn consecutive_define_fields_use_the_transactions_own_catalog() -> Result<()> {
+		let ds = Datastore::new("memory").await?;
+		let txn = ds.transaction(Write).await?;
+		txn.ensure_ns_db(None, "test", "test").await?;
+		txn.commit().await?;
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(
+			&ds,
+			&session,
+			"BEGIN;
+			 DEFINE TABLE thing SCHEMAFULL;
+			 DEFINE FIELD metadata ON thing TYPE object FLEXIBLE;
+			 DEFINE FIELD metadata.owner ON thing TYPE string;
+			 DEFINE FIELD name ON thing TYPE string;
+			 CREATE thing:one SET metadata.owner = 'me', name = 'n';
+			 COMMIT;",
+		)
+		.await?;
+		let res = ds.execute("SELECT metadata.owner, name FROM thing:one;", &session, None).await?;
+		let mut rendered = String::new();
+		for row in res {
+			rendered.push_str(&format!("{:?} ", row.result?));
+		}
+		assert!(rendered.contains("me"), "the nested field must be readable: {rendered}");
+		assert!(rendered.contains("n"), "the scalar field must be readable: {rendered}");
 		Ok(())
 	}
 

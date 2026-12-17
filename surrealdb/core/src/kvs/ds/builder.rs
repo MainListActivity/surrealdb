@@ -823,6 +823,7 @@ impl Builder {
 			#[cfg(storage)]
 			temporary_directory: self.temporary_directory,
 			cache: Arc::new(DatastoreCache::new(config.datastore.datastore_cache_size)),
+			index_walk_cache: Arc::new(DatastoreCache::new(super::INDEX_WALK_CACHE_SIZE)),
 			#[cfg(all(feature = "graphql", not(target_family = "wasm")))]
 			graphql_schema_cache: crate::graphql::cache::GraphQLSchemaCache::default(),
 			function_registry,

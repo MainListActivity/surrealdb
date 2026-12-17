@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -35,8 +36,10 @@ use crate::expr::{
 };
 use crate::idx::IndexKeyBase;
 use crate::idx::ft::fulltext::mean_tokens_per_document;
-use crate::key::schema::{RecordKey, RecordPrefix};
-use crate::key::{KVKeyDecode, KVSubspace};
+use crate::key::schema::{
+	EventKey, EventPrefix, FieldKey, IndexDefKey, LayoutPrefix, RecordKey, RecordPrefix,
+};
+use crate::key::{KVKeyDecode, KVSubspace, KVValue, RawRange, Resumable};
 use crate::kvs::LayoutSet;
 use crate::kvs::sequences::next_unissued_value;
 use crate::val::TableName;
@@ -378,6 +381,81 @@ where
 	Ok(())
 }
 
+struct TableExportSchema {
+	fields: Arc<[catalog::FieldDefinition]>,
+	indexes: Arc<[catalog::IndexDefinition]>,
+	events: Arc<[catalog::EventDefinition]>,
+}
+
+struct TableDataExport<'a> {
+	table: &'a TableDefinition,
+	schema: &'a TableExportSchema,
+	batch_size: u32,
+}
+
+async fn table_export_schema(
+	tx: &Transaction,
+	ns: NamespaceId,
+	db: DatabaseId,
+	table: &TableName,
+) -> Result<TableExportSchema> {
+	// Table events, fields, view registrations and index definitions occupy one
+	// contiguous metadata band before live-query registrations and records. Read
+	// that band once rather than paying one empty or short range scan for each
+	// definition kind; the rows a scan returns cost the backend no extra round
+	// trip. The band ends before row layouts: those can outnumber the schema
+	// rows by the table's generation count and export never reads them. View
+	// registrations and index-name reverse keys inside the band are skipped, as
+	// the separate readers never returned them.
+	let start = EventPrefix {
+		ns,
+		db,
+		tb: Cow::Borrowed(table),
+	}
+	.encode_bound()?
+	.to_vec();
+	let end = LayoutPrefix {
+		ns,
+		db,
+		tb: Cow::Borrowed(table),
+	}
+	.encode_bound()?
+	.to_vec();
+	let mut range = RawRange::of_bytes(&start, &end);
+	let mut rows = Vec::new();
+	loop {
+		let page =
+			tx.batch_keys_vals_raw(range.clone(), crate::kvs::NORMAL_BATCH_SIZE, None).await?;
+		if page.result.is_empty() {
+			break;
+		}
+		let last_key = page.result[page.result.len() - 1].0.clone();
+		let more = page.next.is_some();
+		rows.extend(page.result);
+		if !more {
+			break;
+		}
+		range = range.resume_after(&last_key, surrealdb_kvs::Direction::Forward);
+	}
+	let mut stored_fields = Vec::new();
+	let mut stored_indexes = Vec::new();
+	let mut stored_events = Vec::new();
+	for (key, value) in rows {
+		if EventKey::decode_key(&key).is_ok() {
+			stored_events.push(catalog::StoredEventDefinition::kv_decode_value(&value, ())?);
+		} else if FieldKey::decode_key(&key).is_ok() {
+			stored_fields.push(catalog::StoredFieldDefinition::kv_decode_value(&value, ())?);
+		} else if IndexDefKey::decode_key(&key).is_ok() {
+			stored_indexes.push(catalog::StoredIndexDefinition::kv_decode_value(&value, ())?);
+		}
+	}
+	Ok(TableExportSchema {
+		fields: catalog::fields_from_stored(&stored_fields)?,
+		indexes: catalog::from_stored_all(&stored_indexes)?,
+		events: catalog::from_stored_all(&stored_events)?,
+	})
+}
+
 async fn export_tables(
 	tx: &Transaction,
 	exec: &ExecutionContext,
@@ -446,9 +524,15 @@ async fn export_tables(
 		stored.into_iter().partition(|table| view_sources.contains(table.name.as_str()));
 	// Emit the tables the views read first, structure then data, in name order.
 	for table in &read_by_a_view {
-		export_table_structure(tx, ns, db, table, chn).await?;
+		let schema = table_export_schema(tx, ns, db, &table.name).await?;
+		export_table_structure(table, &schema, chn).await?;
 		if cfg.records {
-			export_table_data(tx, exec, ns, db, table, chn, batch_size).await?;
+			let data = TableDataExport {
+				table,
+				schema: &schema,
+				batch_size,
+			};
+			export_table_data(tx, exec, ns, db, &data, chn).await?;
 		}
 	}
 	// A view is derived state: replaying its `DEFINE TABLE` recomputes it from
@@ -556,10 +640,16 @@ async fn export_tables(
 		// a target's right source from a same-named wrong one. Which failure to
 		// have is a product decision rather than an exporter's, so the order
 		// is unchanged until it is made.
+		let schema = table_export_schema(tx, ns, db, &table.name).await?;
 		if cfg.records {
-			export_table_data(tx, exec, ns, db, table, chn, batch_size).await?;
+			let data = TableDataExport {
+				table,
+				schema: &schema,
+				batch_size,
+			};
+			export_table_data(tx, exec, ns, db, &data, chn).await?;
 		}
-		export_table_structure(tx, ns, db, table, chn).await?;
+		export_table_structure(table, &schema, chn).await?;
 	}
 	// The stored tables no view reads, structure and data together, in name
 	// order — after every view definition, so a reference or an edge into a view
@@ -573,9 +663,15 @@ async fn export_tables(
 	// defined every name up front would let that definition succeed against an
 	// empty table and recompute the rows away instead.
 	for table in &unread {
-		export_table_structure(tx, ns, db, table, chn).await?;
+		let schema = table_export_schema(tx, ns, db, &table.name).await?;
+		export_table_structure(table, &schema, chn).await?;
 		if cfg.records {
-			export_table_data(tx, exec, ns, db, table, chn, batch_size).await?;
+			let data = TableDataExport {
+				table,
+				schema: &schema,
+				batch_size,
+			};
+			export_table_data(tx, exec, ns, db, &data, chn).await?;
 		}
 	}
 
@@ -812,10 +908,8 @@ fn cyclic_members(views: &[(&str, &[TableName])], stuck: &[usize]) -> HashSet<us
 }
 
 async fn export_table_structure(
-	tx: &Transaction,
-	ns: NamespaceId,
-	db: DatabaseId,
 	table: &TableDefinition,
+	schema: &TableExportSchema,
 	chn: &Sender<Vec<u8>>,
 ) -> Result<()> {
 	chn.send(bytes!("-- ------------------------------")).await?;
@@ -824,7 +918,6 @@ async fn export_table_structure(
 	chn.send(bytes!("")).await?;
 	chn.send(bytes!(format!("{};", table.to_sql()))).await?;
 	chn.send(bytes!("")).await?;
-	let tb_name = table.name.clone();
 	// Export all table field definitions with OVERWRITE to ensure
 	// idempotent re-import (relation tables auto-generate in/out fields,
 	// and array types generate sub-field definitions that would conflict).
@@ -832,24 +925,21 @@ async fn export_table_structure(
 	// its table definition regenerates and whose explicit redefinition the
 	// importer would reject — so no field lines are emitted for it.
 	if crate::kvs::lightweight::lightweight_relation(&table.table_type).is_none() {
-		let fields = tx.all_tb_fields(ns, db, &tb_name, None).await?;
 		// The components a named `id` declares are derived from it, so the `id`
 		// statement is their only definition; a line of their own would be refused
 		// on import as a field that clashes with the record id.
-		for field in fields.iter().filter(|field| !field.is_key_part()) {
+		for field in schema.fields.iter().filter(|field| !field.is_key_part()) {
 			chn.send(bytes!(format!("{};", field.to_sql_overwrite()))).await?;
 		}
 	}
 	chn.send(bytes!("")).await?;
 	// Export all table index definitions for this table
-	let indexes = tx.all_tb_indexes(ns, db, &tb_name, None).await?;
-	for index in indexes.iter() {
+	for index in schema.indexes.iter() {
 		chn.send(bytes!(format!("{};", index.to_sql()))).await?;
 	}
 	chn.send(bytes!("")).await?;
 	// Export all table event definitions for this table
-	let events = tx.all_tb_events(ns, db, &tb_name, None).await?;
-	for event in events.iter() {
+	for event in schema.events.iter() {
 		chn.send(bytes!(format!("{};", event.to_sql()))).await?;
 	}
 	chn.send(bytes!("")).await?;
@@ -1156,10 +1246,12 @@ async fn export_table_data(
 	exec: &ExecutionContext,
 	ns: NamespaceId,
 	db: DatabaseId,
-	table: &TableDefinition,
+	data: &TableDataExport<'_>,
 	chn: &Sender<Vec<u8>>,
-	batch_size: u32,
 ) -> Result<()> {
+	let table = data.table;
+	let schema = data.schema;
+	let batch_size = data.batch_size;
 	chn.send(bytes!("-- ------------------------------")).await?;
 	chn.send(bytes!(format!("-- TABLE DATA: {}", InlineCommentDisplay(&table.name)))).await?;
 	chn.send(bytes!("-- ------------------------------")).await?;
@@ -1209,12 +1301,12 @@ async fn export_table_data(
 	// keys one scan reads: the scan size trades KV round trips against memory,
 	// while the `INSERT` size sets the size of a transaction on re-import. The
 	// index set only bears on the second.
-	let indexes = tx.all_tb_indexes(ns, db, &tb_name, None).await?;
+	let indexes = &schema.indexes;
 	// A `REFERENCE` field writes back-reference keys on every write path, a
 	// restore included, so its fan-out is part of what one record costs. Only a
 	// definition with a `REFERENCE` is read from the list, so the derived
 	// definitions of named record id components (which have none) are inert here.
-	let fields = tx.all_tb_fields(ns, db, &tb_name, None).await?;
+	let fields = &schema.fields;
 	// A record's value decodes only with its own key's record id, so the table's
 	// records are read as bytes and decoded per key by `export_regular_data`.
 	let records = RecordPrefix {
@@ -1258,7 +1350,7 @@ async fn export_table_data(
 		};
 		let sample = decode_sample(&batch.result, &stamps, &rows, FAN_OUT_SAMPLE).await?;
 		let per_insert = records_per_insert(
-			keys_per_record(tx, ns, db, &tb_name, &indexes, &fields, &sample).await?,
+			keys_per_record(tx, ns, db, &tb_name, indexes, fields, &sample).await?,
 			batch_size,
 		);
 		for (group, stamps) in batch.result.chunks(per_insert).zip(stamps.chunks(per_insert)) {
@@ -1587,6 +1679,8 @@ fn in_dependency_order(
 
 #[cfg(test)]
 mod tests {
+	use surrealdb_catalog::providers::{DatabaseProvider, TableProvider};
+
 	use super::{HashSet, INSERT_KEY_BUDGET, TableName, records_per_insert, view_order};
 
 	/// The fewest keys a statement writes once, whatever its group size: one index
@@ -1721,6 +1815,51 @@ mod tests {
 			line(&database(DatabaseCompatibility::LEVEL_4, true)).as_deref(),
 			Some("DEFINE DATABASE OVERWRITE $session.db STRICT COMPATIBILITY 4")
 		);
+	}
+
+	/// The merged metadata read returns exactly what the catalog readers it
+	/// replaces return, including derived record-id fields.
+	#[tokio::test]
+	async fn merged_table_schema_matches_the_catalog_readers() -> anyhow::Result<()> {
+		use surrealdb_kvs::TransactionType::Read;
+
+		use crate::dbs::Session;
+		use crate::kvs::Datastore;
+
+		let ds = Datastore::new("memory").await?;
+		let owner = Session::owner().with_ns("test").with_db("test");
+		for res in ds.execute("DEFINE NAMESPACE test", &Session::owner(), None).await? {
+			res.result?;
+		}
+		for res in ds
+			.execute(
+				"DEFINE DATABASE test; DEFINE TABLE person; 				 DEFINE FIELD name ON person TYPE string; 				 DEFINE INDEX person_name ON person FIELDS name; 				 DEFINE EVENT person_event ON person WHEN $before != $after THEN {};",
+				&owner,
+				None,
+			)
+			.await?
+		{
+			res.result?;
+		}
+		let tx = ds.transaction(Read).await?;
+		let table = TableName::from("person");
+		let (ns, db) = merged_ns_db(&tx).await?;
+		let merged = super::table_export_schema(&tx, ns, db, &table).await?;
+		assert_eq!(merged.fields.as_ref(), tx.all_tb_fields(ns, db, &table, None).await?.as_ref());
+		assert_eq!(
+			merged.indexes.as_ref(),
+			tx.all_tb_indexes(ns, db, &table, None).await?.as_ref()
+		);
+		assert_eq!(merged.events.as_ref(), tx.all_tb_events(ns, db, &table, None).await?.as_ref());
+		tx.cancel().await?;
+		Ok(())
+	}
+
+	async fn merged_ns_db(
+		tx: &crate::kvs::Transaction,
+	) -> anyhow::Result<(crate::catalog::NamespaceId, crate::catalog::DatabaseId)> {
+		let db = tx.get_db_by_name("test", "test", None).await?.expect("test database");
+		Ok((db.namespace_id, db.database_id))
 	}
 
 	/// `ExportUser` preserves `PASSHASH` and `PASSSCRAM` when `include_secrets`

@@ -387,8 +387,6 @@ pub(crate) async fn define_field_definition_apply(
 
 	txn.replace_tb(ns_name, db_name, &tb).await?;
 
-	// Clear the cache
-	txn.clear_cache();
 	// Ok all good
 	Ok(Value::None)
 }

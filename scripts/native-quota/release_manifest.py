@@ -14,6 +14,7 @@ from typing import Any
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 STAGES = ["canary", "staging", "production"]
 
 
@@ -132,6 +133,48 @@ def platform_digests_from_index(index: dict[str, Any]) -> dict[str, str]:
     return platform_digests
 
 
+def validate_platforms(
+    platforms: Any, platform_digests: dict[str, str]
+) -> dict[str, dict[str, str]]:
+    """Validate and normalize per-platform image identity fields."""
+    require(isinstance(platforms, dict), "image platforms are incomplete")
+    require(set(platforms) == {"amd64", "arm64"}, "image platforms are incomplete")
+    normalized: dict[str, dict[str, str]] = {}
+    for architecture in ("amd64", "arm64"):
+        item = platforms.get(architecture)
+        require(isinstance(item, dict), f"image platform {architecture} is incomplete")
+        manifest_digest = item.get("manifest_digest")
+        config_digest = item.get("config_digest")
+        image_id = item.get("image_id")
+        require(
+            manifest_digest == platform_digests[architecture],
+            f"image platform {architecture} manifest digest differs",
+        )
+        require(
+            isinstance(config_digest, str) and bool(DIGEST_RE.fullmatch(config_digest)),
+            f"image platform {architecture} config digest is invalid",
+        )
+        require(
+            isinstance(image_id, str)
+            and bool(HEX_RE.fullmatch(image_id))
+            and config_digest == f"sha256:{image_id}",
+            f"image platform {architecture} image ID differs from its config digest",
+        )
+        normalized[architecture] = {
+            "manifest_digest": manifest_digest,
+            "config_digest": config_digest,
+            "image_id": image_id,
+        }
+    return normalized
+
+
+def platform_identities(
+    identity: dict[str, Any], platform_digests: dict[str, str], digest: str
+) -> dict[str, dict[str, str]]:
+    require(identity.get("index_digest") == digest, "image identity index digest differs")
+    return validate_platforms(identity.get("platforms"), platform_digests)
+
+
 def immutable_tags(release: str, sha: str, backend: str) -> list[str]:
     require(backend in {"rocksdb", "tikv"}, "unsupported release backend")
     suffix = "-tikv" if backend == "tikv" else ""
@@ -144,6 +187,7 @@ def render_candidate(args: argparse.Namespace) -> None:
     capability = load_json(args.capability)
     image_index = load_json(args.image_index)
     platform_digests = platform_digests_from_index(image_index)
+    image_identity = load_json(args.image_identity)
     sha = args.git_sha.lower()
     digest = args.image_digest.lower()
     require(bool(SHA_RE.fullmatch(sha)), "git SHA must be full 40-character lowercase hex")
@@ -152,6 +196,7 @@ def render_candidate(args: argparse.Namespace) -> None:
     revision = compatibility.get("manifest_revision")
     repository = supply["image_repository"]
     require(args.repository == repository, "workflow image repository differs from compatibility")
+    platforms = platform_identities(image_identity, platform_digests, digest)
     require(capability.get("manifest_revision") == revision, "capability manifest revision differs")
     require(capability.get("fork", {}).get("id") == compatibility.get("fork_id"), "capability fork differs")
     require(capability.get("fork", {}).get("release") == release, "capability release differs")
@@ -195,6 +240,7 @@ def render_candidate(args: argparse.Namespace) -> None:
             "reference": f"{repository}@{digest}",
             "immutable_tags": immutable_tags(release, sha, args.backend),
             "platform_digests": platform_digests,
+            "platforms": platforms,
             "labels": labels,
         },
         "cli": {
@@ -239,6 +285,10 @@ def render_candidate(args: argparse.Namespace) -> None:
             "image_index": {
                 "document": args.image_index.name,
                 "sha256": file_sha256(args.image_index),
+            },
+            "image_identity": {
+                "document": args.image_identity.name,
+                "sha256": file_sha256(args.image_identity),
             },
             "vulnerability_report": {
                 "document": args.vulnerability_report.name,
@@ -311,6 +361,7 @@ def verify_candidate(
         and all(isinstance(value, str) and bool(DIGEST_RE.fullmatch(value)) for value in platform_digests.values()),
         "image platform digests are incomplete",
     )
+    validate_platforms(image.get("platforms"), platform_digests)
     labels = image.get("labels", {})
     require(labels.get("org.opencontainers.image.revision") == sha, "image revision label differs")
     require(labels.get("org.opencontainers.image.version") == release, "image version label differs")
@@ -341,6 +392,7 @@ def verify_candidate(
         "sbom",
         "provenance",
         "image_index",
+        "image_identity",
         "vulnerability_report",
     ]:
         evidence_item = evidence.get(evidence_name, {})
@@ -449,6 +501,7 @@ def parser() -> argparse.ArgumentParser:
     render.add_argument("--sbom", type=Path, required=True)
     render.add_argument("--provenance", type=Path, required=True)
     render.add_argument("--image-index", type=Path, required=True)
+    render.add_argument("--image-identity", type=Path, required=True)
     render.add_argument("--vulnerability-report", type=Path, required=True)
     render.add_argument("--image-signature-verification", type=Path, required=True)
     render.add_argument("--git-sha", required=True)

@@ -18,6 +18,7 @@
 pub(crate) mod event;
 pub mod external;
 pub(crate) mod gc;
+pub mod repair;
 pub(crate) mod router;
 pub(crate) mod subscriber;
 

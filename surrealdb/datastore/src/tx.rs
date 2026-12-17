@@ -4392,6 +4392,9 @@ impl Transaction {
 		self.track_quota_record_range(&rng).await?;
 		if range_may_hold_definitions(&rng.start) {
 			self.touches_catalog();
+			// A range delete does not enumerate the definitions it removes, so no
+			// catalog entry this transaction cached can be trusted across it.
+			self.cache.clear();
 		}
 		// Whether or not the delete completes, it may have removed layouts the transaction holds.
 		let spans_layouts = self.begin_range_delete(&rng);
@@ -4502,6 +4505,9 @@ impl Transaction {
 		self.track_quota_record_range(&rng).await?;
 		if range_may_hold_definitions(&rng.start) {
 			self.touches_catalog();
+			// A range delete does not enumerate the definitions it removes, so no
+			// catalog entry this transaction cached can be trusted across it.
+			self.cache.clear();
 		}
 		let spans_layouts = self.begin_range_delete(&rng);
 		let cleared = self.tr.clrr(rng).await;
@@ -5468,10 +5474,11 @@ impl Transaction {
 	/// table's stored definition as the caller read and
 	/// decoded it, `None` when this build does not decode it.
 	///
-	/// The table's layouts are read afresh, through this transaction, so the answer holds every
-	/// generation the transaction has written and none a range delete has removed. A table whose
-	/// ring this build refuses is refused with [`RecordLayoutError::RingRefused`], and nothing is
-	/// minted on a guess. A table whose definitions this build cannot read
+	/// The table's layouts are the view this transaction holds, which every mint refreshes and
+	/// every spanning range delete clears, so the answer holds every generation the transaction
+	/// has written and none a range delete has removed. A table whose ring this build refuses is
+	/// refused with [`RecordLayoutError::RingRefused`], and nothing is minted on a guess. A table
+	/// whose definitions this build cannot read
 	/// ([`Self::derive_table_layout`] answers `None`) keeps a readable head as it is, and with no
 	/// readable head gets a generation in the document layout, so that it can be written. Any
 	/// other mint goes through [`Self::mint_with`].
@@ -5485,7 +5492,7 @@ impl Transaction {
 		tb: &TableName,
 		stored: Option<&StoredTableDefinition>,
 	) -> Result<()> {
-		let layouts = self.reload_table_layouts(ns, db, tb, None).await?;
+		let layouts = self.table_layouts(ns, db, tb, None).await?;
 		if let Some(refusal) = ring_refusal_error(&layouts) {
 			return Err(refusal);
 		}
@@ -6860,9 +6867,9 @@ impl Transaction {
 	/// one of its definitions does not decode or compile: a build that cannot read a definition
 	/// states nothing from the table's fields.
 	///
-	/// The definitions are read raw through the transaction, never through the field cache, which
-	/// the catalog's raw field writes do not invalidate, so the answer holds every write of this
-	/// transaction. A definition is compiled once for as long as its stored bytes stand
+	/// The definitions are the transaction's own view of the field band: a list already read and
+	/// kept current by the catalog write paths is reused, and otherwise the band is scanned raw.
+	/// A definition is compiled once for as long as its stored bytes stand
 	/// ([`Births::compiled`]): a read compiles only the definitions whose bytes changed since the
 	/// last one. A storage error fails the read.
 	#[inline(never)]
@@ -6881,22 +6888,44 @@ impl Transaction {
 		db: DatabaseId,
 		tb: &TableName,
 	) -> Result<Option<Arc<CompiledFields>>> {
-		let fields = FieldPrefix {
-			ns,
-			db,
-			tb: Cow::Borrowed(tb),
-		}
-		.range()?;
-		let rows = self.getr_raw(fields, None).await?;
+		let qey = cache::tx::Lookup::Fds(ns, db, tb.as_str());
+		let rows = if let Some(cached) = self.cache.get(&qey) {
+			// DDL that validates against the table's fields has already read and
+			// decoded this list. Its writes keep the list current, so deriving the
+			// layout from it avoids reading the same field band again. Key-part
+			// definitions are runtime derivations and have no catalog row.
+			let definitions = cached.try_into_fds()?;
+			let mut rows = Vec::with_capacity(definitions.len());
+			for definition in definitions.iter() {
+				if definition.key_part.is_some() {
+					continue;
+				}
+				let fd = catalog::FieldDefinition::storage_name(&definition.name);
+				let stored = definition.to_stored().kv_encode_value()?;
+				rows.push((fd, stored));
+			}
+			rows
+		} else {
+			let fields = FieldPrefix {
+				ns,
+				db,
+				tb: Cow::Borrowed(tb),
+			}
+			.range()?;
+			let mut rows = Vec::new();
+			for (field_key, value) in self.getr_raw(fields, None).await? {
+				let Ok(decoded) = FieldKey::decode_key(&field_key) else {
+					return Ok(None);
+				};
+				rows.push((decoded.fd.into_owned(), value));
+			}
+			rows
+		};
 		let key = (ns, db, tb.clone());
 		let held = self.births.lock().compiled.remove(&key);
 		let mut previous: CompiledFields = held.map(Arc::unwrap_or_clone).unwrap_or_default();
 		let mut current: CompiledFields = HashMap::with_capacity(rows.len());
-		for (field_key, value) in rows {
-			let Ok(decoded) = FieldKey::decode_key(&field_key) else {
-				return Ok(None);
-			};
-			let fd = decoded.fd.into_owned();
+		for (fd, value) in rows {
 			let compiled = match previous.remove(&fd) {
 				Some(reused) if *reused.bytes == *value.as_slice() => reused,
 				_ => {
@@ -7214,10 +7243,9 @@ impl Transaction {
 		}
 		// Include both levelled catalog writes and raw generated-key writes:
 		// the VM and provider APIs must share the same quota accounting.
-		if let Some(table) = field_definition_table(key) {
+		if let Some((ns, db, tb, fd)) = field_definition_table(key) {
 			if !self.quota_catalog_migration.load(Ordering::Relaxed) {
-				self.track_quota_catalog_key(key, table.0, table.1, &table.2, false, val.is_none())
-					.await?;
+				self.track_quota_catalog_key(key, ns, db, &tb, false, val.is_none()).await?;
 			}
 			let read;
 			let prior = match prior {
@@ -7227,7 +7255,13 @@ impl Transaction {
 					read.as_deref()
 				}
 			};
-			return Ok((prior != val).then_some(Defined::Field(table)));
+			return Ok((prior != val).then(|| {
+				Defined::Field(FieldChange {
+					table: (ns, db, tb),
+					name: fd,
+					definition: val.map(<[u8]>::to_vec),
+				})
+			}));
 		}
 		let Some(defined) = DefinedObject::at(key)? else {
 			return Ok(None);
@@ -7330,8 +7364,8 @@ impl Transaction {
 					return Err(e);
 				}
 			}
-			Some(Defined::Field(table)) => {
-				if let Err(e) = self.note_field_change(table).await {
+			Some(Defined::Field(change)) => {
+				if let Err(e) = self.note_field_change(change).await {
 					self.catalog_write_poisoned.store(true, Ordering::Relaxed);
 					return Err(e);
 				}
@@ -7360,6 +7394,13 @@ impl Transaction {
 			change,
 			..
 		} = change;
+		let (ns, db, tb) = &table;
+		// A raw generated-key write of the table invalidates the same entries a
+		// provider write maintains. The by-name entry names the namespace and
+		// database rather than their ids, so reads of it bypass the cache once
+		// the transaction has changed the catalog rather than guessing its key.
+		self.cache.remove(&cache::tx::Lookup::Tb(*ns, *db, tb.as_str()));
+		self.cache.remove(&cache::tx::Lookup::Tbs(*ns, *db));
 		let forfeits = {
 			let mut births = self.births.lock();
 			match change {
@@ -7409,14 +7450,75 @@ impl Transaction {
 	///
 	/// Nothing here awaits a writer that reaches [`Self::restamp_defined`], so the futures of the
 	/// write methods stay finite.
-	async fn note_field_change(&self, table: (NamespaceId, DatabaseId, TableName)) -> Result<()> {
-		{
-			let mut births = self.births.lock();
-			if births.born.contains_key(&table) {
-				births.unsettled.insert(table.clone());
+	async fn note_field_change(&self, change: FieldChange) -> Result<()> {
+		let FieldChange {
+			table,
+			name,
+			definition,
+		} = change;
+		let written = definition
+			.as_deref()
+			.map(|bytes| {
+				StoredFieldDefinition::kv_decode_value(bytes, ())
+					.and_then(|stored| catalog::FieldDefinition::from_stored(&stored))
+			})
+			.transpose();
+		let (ns, db, tb) = table;
+		let list_key = cache::tx::Lookup::Fds(ns, db, tb.as_ref());
+		let field_key = cache::tx::Lookup::Fd(ns, db, tb.as_str(), &name);
+		match written {
+			Ok(definition) => {
+				if let Some(cached) = self.cache.get(&list_key) {
+					let cached = cached.try_into_fds()?;
+					let mut fields = cached.to_vec();
+					fields.retain(|field| {
+						field.key_part.is_none()
+							&& catalog::FieldDefinition::storage_name(&field.name) != name
+					});
+					if let Some(definition) = definition.as_ref() {
+						fields.push(definition.clone());
+					}
+					let mut keyed = Vec::with_capacity(fields.len());
+					for field in fields {
+						let fd = catalog::FieldDefinition::storage_name(&field.name);
+						let key = FieldKey {
+							ns,
+							db,
+							tb: Cow::Borrowed(&tb),
+							fd: Cow::Borrowed(&fd),
+						}
+						.encode_key()?;
+						keyed.push((key, field.to_stored()));
+					}
+					keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+					let stored = keyed.into_iter().map(|(_, field)| field).collect::<Vec<_>>();
+					self.cache.insert(
+						list_key,
+						cache::tx::Entry::Fds(catalog::fields_from_stored(&stored)?),
+					);
+				}
+				if let Some(definition) = definition {
+					self.cache.insert(field_key, cache::tx::Entry::Any(Arc::new(definition)));
+				} else {
+					self.cache.remove(&field_key);
+				}
+			}
+			Err(_) => {
+				// A definition this build cannot decode may be visible only in raw bytes:
+				// no cached runtime form may answer for it.
+				self.cache.remove(&list_key);
+				self.cache.remove(&field_key);
 			}
 		}
-		let (ns, db, tb) = table;
+		// A field can add, change or remove a REFERENCE target, so the
+		// database-wide summary memoized for the DELETE purge gate is stale.
+		self.cache.remove(&cache::tx::Lookup::DbReferenceTargets(ns, db));
+		{
+			let mut births = self.births.lock();
+			if births.born.contains_key(&(ns, db, tb.clone())) {
+				births.unsettled.insert((ns, db, tb.clone()));
+			}
+		}
 		self.forfeit_conformance(ns, db, &tb).await
 	}
 
@@ -14746,7 +14848,12 @@ impl TableProvider for Transaction {
 					.into());
 				}
 				let qey = cache::tx::Lookup::TbByName(ns, db, tb.as_str());
-				match self.cache.get(&qey) {
+				let cached = if self.changed_catalog() {
+					None
+				} else {
+					self.cache.get(&qey)
+				};
+				match cached {
 					// The entry is in the cache
 					Some(val) => val.try_into_type(),
 					// The entry is not in the cache
@@ -14767,7 +14874,9 @@ impl TableProvider for Transaction {
 							let cached_entry = cache::tx::Entry::Any(
 								Arc::clone(&cached_tb) as Arc<dyn Any + Send + Sync>
 							);
-							self.cache.insert(qey, cached_entry);
+							if !self.changed_catalog() {
+								self.cache.insert(qey, cached_entry);
+							}
 							return Ok(cached_tb);
 						}
 
@@ -14804,7 +14913,8 @@ impl TableProvider for Transaction {
 		Box::pin(async move {
 			self.catalog_reads.note(crate::catalog_reads::CatalogRead::TableByName(ns, db, tb));
 			let qey = cache::tx::Lookup::TbByName(ns, db, tb.as_str());
-			if version.is_none() {
+			let use_cache = version.is_none() && !self.changed_catalog();
+			if use_cache {
 				if let Some(val) = self.cache.get(&qey) {
 					return val.try_into_type().map(Some);
 				}
@@ -14833,7 +14943,7 @@ impl TableProvider for Transaction {
 			};
 
 			let tb = Arc::new(TableDefinition::from_stored(&tb)?);
-			if version.is_none() {
+			if use_cache {
 				let entr = cache::tx::Entry::Any(tb.clone());
 				self.cache.insert(qey, entr);
 				self.keep_for_epoch(
@@ -15246,11 +15356,8 @@ impl TableProvider for Transaction {
 				fd: Cow::Borrowed(&name),
 			};
 			self.set_key(&key, &stored).await?;
-			self.bump_catalog_version(ns, db, tb).await?;
 
-			// Invalidate the cached list of all fields for this table
-			let list_key = cache::tx::Lookup::Fds(ns, db, tb.as_ref());
-			self.cache.remove(&list_key);
+			self.bump_catalog_version(ns, db, tb).await?;
 
 			// Defining a field can add (or change) a REFERENCE, so the
 			// database-wide reference-target summary memoized for the DELETE
@@ -15282,10 +15389,8 @@ impl TableProvider for Transaction {
 				fd: Cow::Borrowed(fd),
 			};
 			self.del_key(&key).await?;
-			self.bump_catalog_version(ns, db, tb).await?;
 
-			// Invalidate the cached list of all fields for this table
-			self.cache.remove(&cache::tx::Lookup::Fds(ns, db, tb.as_ref()));
+			self.bump_catalog_version(ns, db, tb).await?;
 			// The removed field may have been the one REFERENCE that could target
 			// some table, so the database-wide reference-target summary is stale.
 			self.cache.remove(&cache::tx::Lookup::DbReferenceTargets(ns, db));
@@ -17137,7 +17242,17 @@ enum Defined {
 	/// rewritten or removed.
 	Table(TableChange),
 	/// A field definition of the named table, written with other bytes or removed.
-	Field((NamespaceId, DatabaseId, TableName)),
+	Field(FieldChange),
+}
+
+/// What a write of one field definition key changed.
+struct FieldChange {
+	/// The table the field belongs to.
+	table: (NamespaceId, DatabaseId, TableName),
+	/// The field's storage name.
+	name: String,
+	/// The stored bytes written, or `None` when the definition was removed.
+	definition: Option<Vec<u8>>,
 }
 
 /// What a write of a table's definition did ([`Transaction::changed_definition`]).
@@ -17345,7 +17460,7 @@ fn table_definition_at(key: &[u8]) -> Option<(NamespaceId, DatabaseId, TableName
 /// and then on the tag after the table's name before decoding anything, with no allocation and
 /// only checked arithmetic. A table's name is a string in the key's encoding: it ends at the first
 /// zero byte, and a byte below 2 inside it is written with a one byte escape before it.
-fn field_definition_table(key: &[u8]) -> Option<(NamespaceId, DatabaseId, TableName)> {
+fn field_definition_table(key: &[u8]) -> Option<(NamespaceId, DatabaseId, TableName, String)> {
 	if key.len() < 16
 		|| key.first() != Some(&b'/')
 		|| key.get(1) != Some(&b'*')
@@ -17367,7 +17482,7 @@ fn field_definition_table(key: &[u8]) -> Option<(NamespaceId, DatabaseId, TableN
 		return None;
 	}
 	let field = FieldKey::decode_key(key).ok()?;
-	Some((field.ns, field.db, field.tb.into_owned()))
+	Some((field.ns, field.db, field.tb.into_owned(), field.fd.into_owned()))
 }
 
 /// A database-scoped catalog object identified from the key of its

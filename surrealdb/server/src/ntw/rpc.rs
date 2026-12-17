@@ -39,6 +39,7 @@ pub fn router() -> Router<Arc<RpcState>> {
 		.layer(RequestBodyLimitLayer::new(*HTTP_MAX_RPC_BODY_SIZE))
 }
 
+#[expect(clippy::too_many_arguments, reason = "each argument is a distinct axum extractor input")]
 async fn get_handler(
 	ws: RpcUpgrade,
 	Extension(state): Extension<AppState>,

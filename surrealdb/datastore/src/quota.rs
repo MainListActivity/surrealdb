@@ -7,8 +7,9 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use surrealdb_catalog::{Error, QuotaExceededError, QuotaViolation};
 use surrealdb_collections::map;
-use surrealdb_kvs::key::{AnyRange, KVKey, KVKeyDecode, KVSubspace, Resumable};
+use surrealdb_kvs::key::{AnyRange, KVKey, KVKeyDecode, KVSubspace, RawRange, Resumable};
 use surrealdb_kvs::value::KVValue;
+use surrealdb_kvs::{Direction, Key};
 use uuid::Uuid;
 
 use super::Transaction;
@@ -30,6 +31,12 @@ use crate::testing::{QuotaFaultSite, maybe_inject_quota_fault};
 use crate::val::{Datetime, Object, TableName, Value};
 
 const MAX_QUOTA_VIOLATIONS: usize = 64;
+/// One compaction pass may fold this many pending record deltas per database.
+/// The quota readers always include unfolded deltas, so a larger backlog is a
+/// compaction-lag cost rather than a correctness boundary.
+const QUOTA_RECORD_COMPACTION_SCAN_BUDGET: usize = 20_000;
+
+type QuotaRecordDeltaRows = BTreeMap<TableName, Vec<(Vec<u8>, Vec<u8>)>>;
 
 #[derive(Clone, Debug)]
 struct BoundQuotaDatabase {
@@ -953,8 +960,8 @@ impl QuotaTransaction<'_> {
 			.await?
 			.unwrap_or_default();
 		let mut changed = false;
-		for table in self.tx.all_tb(self.ns, self.db, None).await?.iter() {
-			changed |= self.fold_record_deltas(&table.name, epoch, generation, false).await?;
+		for (table, rows) in self.scan_record_delta_pages(epoch, generation).await? {
+			changed |= self.fold_record_delta_rows(&table, epoch, false, rows).await?;
 		}
 		if changed {
 			self.tx
@@ -1017,6 +1024,54 @@ impl QuotaTransaction<'_> {
 			.await
 	}
 
+	fn record_delta_region(&self, epoch: u64) -> Result<RawRange> {
+		let mut prefix = QuotaEpochRoot {
+			ns: self.ns,
+			db: self.db,
+			epoch,
+		}
+		.encode_bound()?
+		.as_slice()
+		.to_vec();
+		prefix.extend_from_slice(b"!rd");
+		let Some(range) = RawRange::prefix_of(Key::from(prefix)) else {
+			bail!("quota record delta prefix has no successor");
+		};
+		Ok(range)
+	}
+
+	async fn scan_record_delta_pages(
+		&self,
+		epoch: u64,
+		generation: u64,
+	) -> Result<QuotaRecordDeltaRows> {
+		let mut range = self.record_delta_region(epoch)?;
+		let mut groups = QuotaRecordDeltaRows::new();
+		let mut scanned = 0usize;
+		while scanned < QUOTA_RECORD_COMPACTION_SCAN_BUDGET {
+			let left = QUOTA_RECORD_COMPACTION_SCAN_BUDGET - scanned;
+			let batch = left.min(NORMAL_BATCH_SIZE as usize) as u32;
+			let page = self.tx.batch_keys_vals_raw(range.clone(), batch, None).await?;
+			if page.result.is_empty() {
+				break;
+			}
+			scanned += page.result.len();
+			let last_key = page.result[page.result.len() - 1].0.clone();
+			let more = page.next.is_some();
+			for (key, value) in page.result {
+				let delta = QuotaRecordDeltaKey::decode_key(&key)?;
+				if delta.generation == generation {
+					groups.entry(delta.table.into_owned()).or_default().push((key, value));
+				}
+			}
+			if !more {
+				break;
+			}
+			range = range.resume_after(&last_key, Direction::Forward);
+		}
+		Ok(groups)
+	}
+
 	async fn fold_record_deltas(
 		&self,
 		table: &TableName,
@@ -1030,6 +1085,16 @@ impl QuotaTransaction<'_> {
 		} else {
 			self.tx.batch_keys_vals_raw(range, NORMAL_BATCH_SIZE, None).await?.result
 		};
+		self.fold_record_delta_rows(table, epoch, finalize, rows).await
+	}
+
+	async fn fold_record_delta_rows(
+		&self,
+		table: &TableName,
+		epoch: u64,
+		finalize: bool,
+		rows: Vec<(Vec<u8>, Vec<u8>)>,
+	) -> Result<bool> {
 		let balance_key = self.record_balance_key(table, epoch);
 		let old = self.tx.get_key(&balance_key, None).await?;
 		if rows.is_empty() && (!finalize || old.is_none()) {
@@ -2393,14 +2458,22 @@ mod memory_transaction_tests {
 	// Deliberately use opaque raw values: these tests exercise physical write
 	// entry points and admission, without importing the SQL VM or row decoder.
 	async fn empty_factory() -> (TransactionFactory, Sequences) {
+		empty_factory_with_drain(false).await
+	}
+
+	async fn empty_factory_with_drain(drain: bool) -> (TransactionFactory, Sequences) {
 		let builder = surrealdb_kvs_any::Backends::community()
 			.new_transaction_builder("mem://", Default::default(), ConfigMap::default())
 			.await
 			.unwrap();
+		let config = crate::TransactionConfig {
+			quota_write_fence_drain: drain,
+			..Default::default()
+		};
 		let factory = TransactionFactory::new(
 			Arc::new(crate::triggers::CommitTriggers::new()),
 			builder,
-			Arc::new(Default::default()),
+			Arc::new(config),
 		);
 		let sequences = Sequences::new(factory.clone(), uuid::Uuid::new_v4());
 		(factory, sequences)
@@ -2440,6 +2513,68 @@ mod memory_transaction_tests {
 		.unwrap();
 		tx.commit().await.unwrap();
 		(factory, sequences)
+	}
+
+	#[tokio::test]
+	async fn compaction_scans_pending_delta_tables_and_preserves_counts() {
+		let (factory, sequences) = empty_factory_with_drain(true).await;
+		let tx = factory.transaction(TransactionType::Write, sequences.clone()).await.unwrap();
+		tx.quota_usage(NS, DB).initialize_new_database().await.unwrap();
+		tx.set_key(
+			&Qg {
+				ns: NS,
+				db: DB,
+			},
+			&1,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+
+		let other = TableName::from("other");
+		let delta = 1i128.to_be_bytes().to_vec();
+		let tx = factory.transaction(TransactionType::Write, sequences.clone()).await.unwrap();
+		for (table, id) in [(table(), 1u128), (other.clone(), 2u128)] {
+			tx.put_key(
+				&QuotaRecordDeltaKey {
+					ns: NS,
+					db: DB,
+					epoch: 1,
+					table: Cow::Borrowed(&table),
+					generation: 1,
+					uid: Uuid::from_u128(id),
+				},
+				&delta,
+			)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
+
+		let tx = factory.transaction(TransactionType::Write, sequences.clone()).await.unwrap();
+		let quota = tx.quota_usage(NS, DB);
+		let groups = quota.scan_record_delta_pages(1, 1).await.unwrap();
+		assert_eq!(
+			groups.keys().map(ToString::to_string).collect::<Vec<_>>(),
+			vec!["items".to_string(), "other".to_string()]
+		);
+		for (table, rows) in groups {
+			quota.fold_record_delta_rows(&table, 1, false, rows).await.unwrap();
+		}
+		tx.commit().await.unwrap();
+
+		let read = factory.transaction(TransactionType::Read, sequences.clone()).await.unwrap();
+		let usage = read.quota_usage(NS, DB);
+		for table in [table(), other] {
+			let balance = read
+				.get_key(&usage.record_balance_key(&table, 1), None)
+				.await
+				.unwrap()
+				.expect("compacted record balance");
+			assert_eq!(decode_record_delta(&balance).unwrap(), 1);
+		}
+		assert!(usage.scan_record_delta_pages(1, 1).await.unwrap().is_empty());
+		read.cancel().await.unwrap();
 	}
 
 	#[tokio::test]
