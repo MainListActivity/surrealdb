@@ -217,4 +217,12 @@ impl EpochCatalog {
 	pub(crate) fn insert<T: Send + Sync + 'static>(&self, lookup: Lookup<'_>, value: Arc<T>) {
 		self.entries.insert(lookup.into(), value);
 	}
+
+	/// Drop every entry, as enabling the sole-writer reading requires: entries
+	/// keyed by epochs the catalog has since left behind — under multi-writer
+	/// reading, when other writers' commits never counted here — would answer
+	/// their epoch again once the count is trusted.
+	pub(crate) fn clear(&self) {
+		self.entries.clear();
+	}
 }

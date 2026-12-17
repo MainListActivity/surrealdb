@@ -1952,6 +1952,9 @@ impl RollbackAction for ReleaseTableRemoval {
 
 impl Drop for Transaction {
 	fn drop(&mut self) {
+		if self.catalog_epoch != NO_CATALOG_EPOCH {
+			self.triggers.sole_epoch_open.fetch_sub(1, Ordering::SeqCst);
+		}
 		if self.live_bucket != crate::triggers::NO_LIVE_BUCKET {
 			self.triggers.live.close(self.live_bucket);
 		}
@@ -2417,6 +2420,9 @@ impl Transaction {
 		sole_writer: bool,
 		feature: Arc<FeatureLevelCell>,
 	) -> Transaction {
+		if catalog_epoch != NO_CATALOG_EPOCH {
+			triggers.sole_epoch_open.fetch_add(1, Ordering::SeqCst);
+		}
 		Transaction {
 			local,
 			started_at: Instant::now(),

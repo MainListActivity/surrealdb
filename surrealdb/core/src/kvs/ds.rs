@@ -2246,6 +2246,23 @@ impl Datastore {
 		}
 	}
 
+	/// A fork as another process writing the same store would be, but without
+	/// the shared-store assumption: both datastores keep whatever sole-writer
+	/// reading they are given, so the catalog-mode switch can be tested against
+	/// a peer whose catalog commits this datastore's commit count does not see.
+	#[cfg(test)]
+	pub(crate) fn fork_for_test_as_sole_peer(&self, id: Uuid) -> Self {
+		let triggers = Arc::new(CommitTriggers::new());
+		let transaction_factory = self.transaction_factory.with_triggers(Arc::clone(&triggers));
+		let mut fork = self.fork_for_test_with_node_id(id);
+		fork.index_builder =
+			IndexBuilder::new(transaction_factory.clone(), self.index_builder.spawner());
+		fork.sequences = Sequences::new(transaction_factory.clone(), id);
+		fork.transaction_factory = transaction_factory;
+		fork.triggers = triggers;
+		fork
+	}
+
 	/// A fork as another process writing the same store would be: its own node id, and its own
 	/// commit triggers, so it counts its own transactions; both datastores then take the
 	/// protocols of a store other processes write too.
@@ -2579,6 +2596,93 @@ impl Datastore {
 	/// Number of locally queued or active LIVE deliveries.
 	pub fn pending_live_deliveries(&self) -> usize {
 		self.live_query_broker.as_ref().map_or(0, |broker| broker.pending())
+	}
+
+	/// The runtime catalog-mode override in force (`Some`), with `true` naming
+	/// the sole-writer reading of the catalog and `false` the multi-writer one,
+	/// or `None` where transactions follow the backend's startup configuration.
+	/// In memory only: a restart returns to the startup configuration.
+	pub fn catalog_mode_override(&self) -> Option<bool> {
+		self.transaction_factory.catalog_mode_override()
+	}
+
+	/// What the backend reported as its startup sole-catalog-writer
+	/// configuration, once a transaction has been opened through it.
+	pub fn catalog_mode_boot(&self) -> Option<bool> {
+		self.transaction_factory.catalog_mode_boot()
+	}
+
+	/// How many transactions that trust a catalog epoch are still open. After
+	/// the override forces the multi-writer reading no new transaction joins
+	/// them, so zero means the sole-writer reading has drained.
+	pub fn sole_epoch_open(&self) -> usize {
+		self.transaction_factory.sole_epoch_open()
+	}
+
+	/// The seconds until the newest other live node's heartbeat expires — the
+	/// longest the sole-writer reading can still be refused for if every other
+	/// node has already stopped heartbeating, or `None` where nothing forbids
+	/// the switch. Node rows expire by [`NODE_LIVENESS`]; a node heartbeats
+	/// every few seconds, so a just-stopped node blocks the switch for at most
+	/// about that long.
+	pub async fn catalog_mode_sole_blocker_seconds(&self) -> Option<u64> {
+		use surrealdb_datastore::TransactionType;
+		let txn = self.transaction(TransactionType::Write).await.ok()?;
+		let nodes = txn.all_nodes().await.ok()?;
+		txn.cancel().await.ok()?;
+		let now = self.clock_now();
+		let liveness_ms = u64::try_from(NODE_LIVENESS.as_millis()).unwrap_or(u64::MAX);
+		nodes
+			.iter()
+			.filter(|node| {
+				node.id != self.id && node.is_active() && node.heartbeat >= now - NODE_LIVENESS
+			})
+			.map(|node| {
+				// The expiry instant is heartbeat + NODE_LIVENESS; what is left
+				// of it, rounded up so a script polling on the hint never finds
+				// the row still live.
+				let expiry_ms = node.heartbeat.value.saturating_add(liveness_ms);
+				expiry_ms.saturating_sub(now.value).div_ceil(1000).max(1)
+			})
+			.reduce(u64::max)
+	}
+
+	/// Switch how transactions opened from now on read the catalog: the
+	/// sole-writer reading (`true`) or the multi-writer one (`false`).
+	///
+	/// Switching to the multi-writer reading takes effect for the next
+	/// transaction; ones already open finish under the reading they opened
+	/// with, and [`Self::sole_epoch_open`] says when the last of them has
+	/// closed. Switching to the sole-writer reading first refuses while any
+	/// other node of the store is live — another writer would move the catalog
+	/// without this datastore's commit count — then drops every cached epoch
+	/// entry, because entries keyed by epochs the catalog has since left
+	/// behind would answer their epoch again, and only then enables it.
+	pub async fn set_catalog_mode(&self, sole: bool) -> Result<(), anyhow::Error> {
+		use surrealdb_datastore::TransactionType;
+		if sole {
+			let txn = self.transaction(TransactionType::Write).await?;
+			let nodes = txn.all_nodes().await?;
+			txn.cancel().await?;
+			let now = self.clock_now();
+			let others: Vec<Uuid> = nodes
+				.iter()
+				.filter(|node| {
+					node.id != self.id && node.is_active() && node.heartbeat >= now - NODE_LIVENESS
+				})
+				.map(|node| node.id)
+				.collect();
+			if !others.is_empty() {
+				return Err(anyhow::anyhow!(
+					"catalog mode cannot switch to the sole-writer reading: {} other live node(s) in the store, first of them {}",
+					others.len(),
+					others[0]
+				));
+			}
+			self.transaction_factory.clear_epoch_catalog();
+		}
+		self.transaction_factory.set_catalog_mode_override(sole);
+		Ok(())
 	}
 
 	/// Does the datastore allow excecuting an RPC method?
@@ -13232,17 +13336,29 @@ impl crate::dbs::NodeEndpointResolver for CatalogNodeEndpointResolver {
 	fn resolve(
 		&self,
 		target_node: [u8; 16],
-	) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = crate::dbs::NodeEndpointResolution> + Send + '_>,
+	> {
 		Box::pin(async move {
+			use crate::dbs::NodeEndpointResolution;
 			let uuid = Uuid::from_bytes(target_node);
-			let txn =
-				self.transaction_factory.transaction(Read, self.sequences.clone()).await.ok()?;
+			let txn = self.transaction_factory.transaction(Read, self.sequences.clone()).await.ok();
+			let Some(txn) = txn else {
+				return NodeEndpointResolution::Absent;
+			};
 			let key = NodeKey {
 				nd: uuid,
 			};
-			let node: Option<Node> = txn.get_key(&key, None).await.ok()?;
+			let node: Option<Node> = txn.get_key(&key, None).await.ok().flatten();
 			let _ = txn.cancel().await;
-			node.and_then(|n| n.http_endpoint)
+			match node {
+				Some(node) if node.is_archived() => NodeEndpointResolution::Archived,
+				Some(node) => match node.http_endpoint {
+					Some(endpoint) => NodeEndpointResolution::Endpoint(endpoint),
+					None => NodeEndpointResolution::Absent,
+				},
+				None => NodeEndpointResolution::Absent,
+			}
 		})
 	}
 }

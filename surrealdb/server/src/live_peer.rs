@@ -121,32 +121,45 @@ impl MessageBroker for PeerBroker {
 						tracing::warn!("No routing context for LIVE peer change");
 						return;
 					};
+					// An archived node can never acknowledge: its subscriptions are
+					// the repair tooling's to remove, so delivery is not attempted,
+					// retried, or logged per event. Anything else may be a live node
+					// whose endpoint publication or network is briefly behind.
+					let mut archived = false;
 					for attempt in 0..3 {
 						if attempt > 0 {
 							tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
 						}
-						let Some(url) = routing
-							.endpoint_resolver
-							.resolve(target)
-							.await
-							.as_deref()
-							.and_then(endpoint)
-						else {
-							continue;
-						};
-						if self
-							.client
-							.post(url)
-							.header(SECRET_HEADER, &self.key)
-							.body(body.clone())
-							.send()
-							.await
-							.is_ok_and(|response| response.status() == StatusCode::NO_CONTENT)
-						{
-							return;
+						match routing.endpoint_resolver.resolve(target).await {
+							surrealdb_core::dbs::NodeEndpointResolution::Archived => {
+								archived = true;
+								break;
+							}
+							surrealdb_core::dbs::NodeEndpointResolution::Absent => {
+								continue;
+							}
+							surrealdb_core::dbs::NodeEndpointResolution::Endpoint(address) => {
+								let Some(url) = endpoint(&address) else {
+									continue;
+								};
+								if self
+									.client
+									.post(url)
+									.header(SECRET_HEADER, &self.key)
+									.body(body.clone())
+									.send()
+									.await
+									.is_ok_and(|response| {
+										response.status() == StatusCode::NO_CONTENT
+									}) {
+									return;
+								}
+							}
 						}
 					}
-					tracing::warn!(target_node = %change.target, "LIVE peer delivery was not acknowledged");
+					if !archived {
+						tracing::warn!(target_node = %change.target, "LIVE peer delivery was not acknowledged");
+					}
 				}
 			}
 		})

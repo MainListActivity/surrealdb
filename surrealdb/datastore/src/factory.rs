@@ -227,7 +227,7 @@ impl TransactionFactory {
 			}
 		};
 		let sole_writer = self.engine_is_sole_writer(inner.sole_writer());
-		let counts_catalog = self.engine_is_sole_writer(inner.sole_catalog_writer());
+		let counts_catalog = self.engine_is_sole_catalog_writer(inner.sole_catalog_writer());
 		let catalog_epoch =
 			settled.filter(|_| counts_catalog).unwrap_or(crate::tx::NO_CATALOG_EPOCH);
 		let build_epoch =
@@ -365,8 +365,9 @@ impl TransactionFactory {
 				// and never trusted as the sole writer's view.
 				let sole_writer =
 					self.engine_is_sole_writer(transaction.sole_writer()) && !info.stale;
-				let counts_catalog =
-					self.engine_is_sole_writer(transaction.sole_catalog_writer()) && !info.stale;
+				let counts_catalog = self
+					.engine_is_sole_catalog_writer(transaction.sole_catalog_writer())
+					&& !info.stale;
 				let catalog_epoch =
 					settled.filter(|_| counts_catalog).unwrap_or(crate::tx::NO_CATALOG_EPOCH);
 				let build_epoch =
@@ -442,7 +443,7 @@ impl TransactionFactory {
 			}
 		};
 		let sole_writer = self.engine_is_sole_writer(inner.sole_writer());
-		let counts_catalog = self.engine_is_sole_writer(inner.sole_catalog_writer());
+		let counts_catalog = self.engine_is_sole_catalog_writer(inner.sole_catalog_writer());
 		let catalog_epoch =
 			settled.filter(|_| counts_catalog).unwrap_or(crate::tx::NO_CATALOG_EPOCH);
 		let build_epoch =
@@ -537,12 +538,79 @@ impl TransactionFactory {
 		&self.triggers
 	}
 
+	/// The runtime catalog-mode override in force: `Some(true)` the sole-writer
+	/// reading, `Some(false)` the multi-writer one, `None` the backend's startup
+	/// configuration. In memory only; see [`CommitTriggers::catalog_mode_override`].
+	pub fn catalog_mode_override(&self) -> Option<bool> {
+		match self.triggers.catalog_mode_override.load(std::sync::atomic::Ordering::Acquire) {
+			1 => Some(false),
+			2 => Some(true),
+			_ => None,
+		}
+	}
+
+	/// What the backend reported as its startup sole-catalog-writer
+	/// configuration, once a transaction has been opened through it: `None`
+	/// before the first one.
+	pub fn catalog_mode_boot(&self) -> Option<bool> {
+		match self.triggers.catalog_mode_boot.load(std::sync::atomic::Ordering::Acquire) {
+			1 => Some(false),
+			2 => Some(true),
+			_ => None,
+		}
+	}
+
+	/// Set the runtime catalog-mode override; see [`Self::catalog_mode_override`].
+	pub fn set_catalog_mode_override(&self, sole: bool) {
+		self.triggers.catalog_mode_override.store(
+			if sole {
+				2
+			} else {
+				1
+			},
+			std::sync::atomic::Ordering::Release,
+		);
+	}
+
+	/// How many transactions that trust a catalog epoch are still open; see
+	/// [`CommitTriggers::sole_epoch_open`].
+	pub fn sole_epoch_open(&self) -> usize {
+		self.triggers.sole_epoch_open.load(std::sync::atomic::Ordering::Acquire)
+	}
+
+	/// Drop every cached catalog-epoch entry, as enabling the sole-writer
+	/// reading requires; see [`crate::cache::epoch::EpochCatalog::clear`].
+	pub fn clear_epoch_catalog(&self) {
+		self.triggers.epoch_catalog.clear();
+	}
+
 	/// Whether a transaction the engine reports the store's sole writer (`engine`) reads the
 	/// catalog as the datastore's own commits left it: not when this datastore stands for one of
 	/// several processes writing the store, as the tests of that case have it, whose catalog the
 	/// other processes change without this datastore's commits counting it.
 	fn engine_is_sole_writer(&self, engine: bool) -> bool {
 		engine && !self.triggers.pending_guard_fences.assumes_shared_store()
+	}
+
+	/// [`Self::engine_is_sole_writer`] for the catalog view, with the runtime
+	/// override applied: the operator's `/_internal/catalog-mode` switch wins
+	/// over the backend's startup configuration until the process restarts.
+	fn engine_is_sole_catalog_writer(&self, engine: bool) -> bool {
+		use std::sync::atomic::Ordering;
+		self.triggers.catalog_mode_boot.store(
+			if engine {
+				2
+			} else {
+				1
+			},
+			Ordering::Release,
+		);
+		let engine = match self.triggers.catalog_mode_override.load(Ordering::Acquire) {
+			1 => false,
+			2 => true,
+			_ => engine,
+		};
+		self.engine_is_sole_writer(engine)
 	}
 
 	/// A factory over the same store with its own commit triggers, as a second

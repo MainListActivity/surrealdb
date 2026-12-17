@@ -2,6 +2,8 @@ pub mod api;
 mod auth;
 pub mod bucket;
 pub mod capabilities;
+mod capabilities_endpoint;
+mod catalog_mode;
 pub mod client_ip;
 mod drain;
 pub mod error;
@@ -180,6 +182,7 @@ pub fn community_router(exclude: &[&str]) -> Router<Arc<RpcState>> {
 		.route("/status", get(|| async {}))
 		.merge(capabilities::router())
 		.merge(drain::router())
+		.merge(catalog_mode::router())
 		.merge(crate::live_peer::router())
 		.merge(health::router());
 	if !exclude.contains(&"/ready") {
@@ -192,6 +195,7 @@ pub fn community_router(exclude: &[&str]) -> Router<Arc<RpcState>> {
 		.merge(rpc::router())
 		.merge(grpc::router())
 		.merge(version::router())
+		.merge(capabilities_endpoint::router())
 		.merge(sync::router())
 		.merge(sql::router())
 		.merge(signin::router())

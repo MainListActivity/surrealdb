@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Args, ValueEnum};
+use surrealdb_cnf::ConfigMap;
 use surrealdb_core::kvs::{Datastore, TransactionBuilderFactory};
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -36,9 +37,13 @@ pub async fn init<F: TransactionBuilderFactory>(
 			"no repair selected; pass --live-queries dry-run, inspect the report, then pass --live-queries apply"
 		));
 	};
+	// The same environment configuration `start` builds with: storage backends
+	// parse their typed config (TiKV's mTLS paths among it) from this map, and a
+	// repair against a cluster that needs it fails to connect without it.
 	let datastore = Datastore::builder()
 		.without_maintenance_tasks()
 		.without_startup_transactions()
+		.with_config(ConfigMap::from_env())
 		.build_with_factory_path(&args.path, composer)
 		.await?;
 	let apply = matches!(mode, LiveQueryRepairMode::Apply);

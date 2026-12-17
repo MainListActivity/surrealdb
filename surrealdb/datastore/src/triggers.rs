@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
@@ -507,6 +507,21 @@ pub struct CommitTriggers {
 	/// The tables a transaction open through the datastore is removing, whose rows the table
 	/// migration job leaves alone until that transaction ends; see [`TableRemovals`].
 	pub(crate) table_removals: TableRemovals,
+	/// The operator's runtime override of whether this datastore writes the
+	/// store's catalog alone: `0` inherits the backend's startup configuration,
+	/// `1` forces the multi-writer reading of it, `2` forces the sole-writer
+	/// one. In memory only: a restart returns to the startup configuration.
+	pub(crate) catalog_mode_override: AtomicU8,
+	/// What the backend first reported as its startup sole-catalog-writer
+	/// configuration: `0` not yet observed, `1` multi-writer, `2` sole-writer.
+	/// Recorded so the operator's status endpoint can name the effective
+	/// reading where no override is set.
+	pub(crate) catalog_mode_boot: AtomicU8,
+	/// The transactions open through the datastore that were given a catalog
+	/// epoch to trust. After the override forces the multi-writer reading no
+	/// new transaction joins them, so the count falling to zero is the drain
+	/// of the sole-writer reading.
+	pub(crate) sole_epoch_open: AtomicUsize,
 	/// The transactions open through the datastore, by the epoch they opened
 	/// in; see [`LiveTransactions`].
 	pub(crate) live: LiveTransactions,

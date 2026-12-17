@@ -18,6 +18,8 @@ mod blocking_rebuild_index_test;
 #[cfg(feature = "kv-mem")]
 mod caller_owned_transaction_test;
 #[cfg(feature = "kv-mem")]
+mod catalog_mode_test;
+#[cfg(feature = "kv-mem")]
 mod changefeed_gc_test;
 #[cfg(feature = "kv-mem")]
 mod compatibility_test;
@@ -92,7 +94,6 @@ mod stale_read_test;
 mod table_migration_resilience_test;
 #[cfg(feature = "kv-mem")]
 mod table_migration_test;
-#[cfg(feature = "kv-mem")]
 mod tx_cache_test;
 mod tx_cache_versioned_test;
 #[cfg(feature = "kv-mem")]

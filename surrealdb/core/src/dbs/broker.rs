@@ -85,13 +85,30 @@ impl RoutedNotification {
 /// Cross-node delivery is a server-side concern; WASM datastores never attach a resolver and
 /// the trait is intentionally `Send + Sync`-bound to match the broker, which always is.
 pub trait NodeEndpointResolver: Send + Sync + Debug {
-	/// Returns `Some(endpoint)` when the `target_node` row exists and carries an
-	/// `http_endpoint`, `None` otherwise (including on transient read errors —
-	/// the relay drops and logs).
+	/// What the catalog says about delivering to `target_node` right now.
+	/// Transient read errors answer [`NodeEndpointResolution::Absent`], the
+	/// answer a live node whose heartbeat has not yet published its endpoint
+	/// also gives: retrying either may succeed, where an archived node never
+	/// will.
 	fn resolve(
 		&self,
 		target_node: [u8; 16],
-	) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>>;
+	) -> Pin<Box<dyn Future<Output = NodeEndpointResolution> + Send + '_>>;
+}
+
+/// The catalog's answer to resolving a node's delivery endpoint
+/// ([`NodeEndpointResolver::resolve`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeEndpointResolution {
+	/// A live node's endpoint: deliver here.
+	Endpoint(String),
+	/// The node is archived: delivery can never succeed, and its subscriptions
+	/// are the repair tooling's to remove, so nothing is retried or logged
+	/// per event.
+	Archived,
+	/// No live endpoint is known: the node row is absent, carries no endpoint
+	/// yet, or the read failed. Retrying may succeed.
+	Absent,
 }
 
 /// Routing-time context handed to a broker once after the [`Datastore`] is built.

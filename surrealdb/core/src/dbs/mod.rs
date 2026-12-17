@@ -25,8 +25,8 @@ pub(crate) use surrealdb_rpc::{
 };
 
 pub use self::broker::{
-	BrokerRoutingContext, LiveDelivery, LocalMessageBroker, MessageBroker, NodeEndpointResolver,
-	RoutedNotification,
+	BrokerRoutingContext, LiveDelivery, LocalMessageBroker, MessageBroker, NodeEndpointResolution,
+	NodeEndpointResolver, RoutedNotification,
 };
 pub(crate) use self::broker::{DefaultBroker, OrderedBroker, SendKill};
 pub(crate) use self::capabilities::Capabilities;

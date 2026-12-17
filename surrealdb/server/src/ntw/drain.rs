@@ -29,7 +29,10 @@ pub(super) async fn admission(
 	if datastore.is_draining()
 		&& !matches!(
 			request.uri().path(),
-			PATH | crate::live_peer::PATH | "/ready" | "/health" | "/status" | "/metrics"
+			PATH | crate::live_peer::PATH
+				| crate::ntw::catalog_mode::PATH
+				| "/ready" | "/health"
+				| "/status" | "/metrics"
 		) {
 		return Error::Draining.into_response();
 	}
