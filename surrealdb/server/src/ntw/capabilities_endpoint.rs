@@ -5,11 +5,13 @@ use serde::Serialize;
 use super::AppState;
 use crate::cnf::{PKG_NAME, PKG_VERSION};
 
+pub const PATH: &str = "/_internal/features";
+
 pub fn router<S>() -> Router<S>
 where
 	S: Clone + Send + Sync + 'static,
 {
-	Router::new().route("/_internal/features", get(handler))
+	Router::new().route(PATH, get(handler))
 }
 
 /// What this binary supports beyond the upstream feature set, machine-readable
