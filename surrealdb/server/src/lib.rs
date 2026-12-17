@@ -34,6 +34,7 @@ pub mod ntw;
 /// Observability wiring: community Prometheus registry, `/metrics` handler,
 /// and the allowlists controlling what may leave the server unauthenticated.
 pub mod observe;
+pub(crate) mod revoke;
 #[cfg(feature = "mysql")]
 pub use surrealdb_mywire as mysql;
 #[cfg(feature = "postgres")]

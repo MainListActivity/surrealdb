@@ -833,6 +833,20 @@ pub struct Transaction {
 	trigger_table_migration: AtomicBool,
 	/// Whether a commit of this transaction queued a reclaim entry.
 	trigger_reclaim: AtomicBool,
+	/// Whether a commit of this transaction wrote an auth revocation.
+	pub(crate) trigger_auth_revocation: AtomicBool,
+	/// The revocation facts this transaction wrote, published to the
+	/// datastore's revocation broadcast once the commit lands. A rolled-back
+	/// transaction drops them with itself, so no connection is ever closed by
+	/// a revocation that did not commit.
+	// Facts queue here as they are written and publish once the commit lands.
+	// A savepoint rollback does not unqueue them: the publish is conservative
+	// in the availability direction — it may close a connection whose
+	// revocation rolled back with the savepoint, which a reconnect repairs —
+	// and never in the security direction, since a revocation that did commit
+	// is always published.
+	pub(crate) pending_auth_revocations:
+		parking_lot::Mutex<Vec<crate::values::auth_revocation::AuthRevocationFact>>,
 	/// The keys of the table migration requests this transaction wrote, which no other
 	/// transaction sees until it commits ([`Self::hold_table_for_removal`]).
 	migration_requests_made: parking_lot::Mutex<Vec<Vec<u8>>>,
@@ -2472,6 +2486,8 @@ impl Transaction {
 			trigger_graph_fold: AtomicBool::new(false),
 			trigger_table_migration: AtomicBool::new(false),
 			trigger_reclaim: AtomicBool::new(false),
+			trigger_auth_revocation: AtomicBool::new(false),
+			pending_auth_revocations: parking_lot::Mutex::default(),
 			migration_requests_made: parking_lot::Mutex::default(),
 			live_bucket: crate::triggers::NO_LIVE_BUCKET,
 			live_write_epoch: AtomicU64::new(NO_LIVE_EPOCH),
@@ -3681,6 +3697,16 @@ impl Transaction {
 		if self.trigger_reclaim.load(Ordering::Relaxed) {
 			// Notify after commit so the queued reclaim entry is visible to the pass.
 			self.triggers.reclaim.notify_one();
+		}
+		if self.trigger_auth_revocation.load(Ordering::Relaxed) {
+			// Publish after commit so a rolled-back revocation never closes a
+			// connection. Receivers apply the facts locally and forward them to
+			// their peers; the frontier and outbox they were committed beside
+			// are what nodes that miss this broadcast recover with.
+			let facts = std::mem::take(&mut *self.pending_auth_revocations.lock());
+			if !facts.is_empty() {
+				self.triggers.publish_auth_revocations(facts);
+			}
 		}
 		self.emit_transaction_event(Outcome::Success);
 		Ok(())
@@ -11277,6 +11303,8 @@ impl Transaction {
 			trigger_graph_fold: AtomicBool::new(false),
 			trigger_table_migration: AtomicBool::new(false),
 			trigger_reclaim: AtomicBool::new(false),
+			trigger_auth_revocation: AtomicBool::new(false),
+			pending_auth_revocations: parking_lot::Mutex::default(),
 			migration_requests_made: parking_lot::Mutex::default(),
 			live_bucket: crate::triggers::NO_LIVE_BUCKET,
 			live_write_epoch: AtomicU64::new(NO_LIVE_EPOCH),

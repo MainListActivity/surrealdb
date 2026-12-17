@@ -48,6 +48,7 @@ macro_rules! impl_kv_value_embedding {
 	};
 }
 
+pub mod auth_revocation;
 pub mod catalog_version;
 pub mod changefeed;
 pub mod diskann;

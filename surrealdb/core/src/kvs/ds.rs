@@ -2125,6 +2125,28 @@ impl Datastore {
 		}
 	}
 
+	/// Subscribe to auth-revocation signals for this process: committed
+	/// revocations, rescan requests from the heartbeat side check, and
+	/// heartbeat liveness. The server watcher is the subscriber; see
+	/// `surrealdb_server::revoke`.
+	pub fn subscribe_auth_revocations(
+		&self,
+	) -> tokio::sync::broadcast::Receiver<surrealdb_datastore::triggers::AuthRevocationSignal> {
+		self.triggers.subscribe_auth_revocations()
+	}
+
+	/// Read the revocation outbox entries after `after` at the present
+	/// snapshot, for the watcher's startup and heartbeat-triggered rescans.
+	pub async fn auth_revocation_outbox_scan(
+		&self,
+		after: Option<uuid::Uuid>,
+	) -> Result<Vec<surrealdb_datastore::values::auth_revocation::AuthRevocationFact>> {
+		let txn = self.transaction(crate::kvs::TransactionType::Read).await?;
+		let facts = txn.auth_revocation_outbox_after(after).await;
+		let _ = txn.cancel().await;
+		facts
+	}
+
 	/// The write-count tracker a write quiescence drains on, for test harnesses
 	/// holding a drain open deterministically through
 	/// [`surrealdb_datastore::triggers::LiveWrites::hold_commit_for_test`].
@@ -4852,7 +4874,31 @@ impl Datastore {
 		let now = self.clock_now();
 		let node = Node::new_with_endpoint(self.id, now, false, self.http_endpoint.clone());
 		catch!(txn, self.write_node(&txn, &key, &node, true).await);
-		run!(txn, self.stamp_drain_heartbeat(&txn, now).await)
+		catch!(txn, self.stamp_drain_heartbeat(&txn, now).await);
+		catch!(txn, self.auth_revocation_heartbeat_check(&txn).await);
+		match txn.commit().await {
+			Err(e) => {
+				let _ = txn.cancel().await;
+				Err(e)
+			}
+			Ok(_) => {
+				self.triggers.signal_heartbeat_ok();
+				Ok(())
+			}
+		}
+	}
+
+	/// The heartbeat's auth-revocation side check: one point read of the
+	/// frontier key inside the heartbeat transaction. When the frontier
+	/// differs from what this process last saw, the revocation watcher is
+	/// signalled to rescan the outbox — the heartbeat itself never scans it,
+	/// so the periodic cost stays at this single point read.
+	pub(crate) async fn auth_revocation_heartbeat_check(&self, txn: &Transaction) -> Result<()> {
+		let frontier = txn.auth_revocation_frontier().await?;
+		if self.triggers.observe_auth_revocation_frontier(frontier) && frontier.is_some() {
+			self.triggers.signal_auth_revocation_rescan();
+		}
+		Ok(())
 	}
 
 	/// Updates this node, bounding each step and explicitly cancelling any
@@ -4904,7 +4950,17 @@ impl Datastore {
 			self.stamp_drain_heartbeat(&txn, now),
 		)
 		.await?;
-		await_node_tx_step(&txn, deadline, timeout_duration, Some(canceller), txn.commit()).await
+		await_node_tx_step(
+			&txn,
+			deadline,
+			timeout_duration,
+			Some(canceller),
+			self.auth_revocation_heartbeat_check(&txn),
+		)
+		.await?;
+		await_node_tx_step(&txn, deadline, timeout_duration, Some(canceller), txn.commit()).await?;
+		self.triggers.signal_heartbeat_ok();
+		Ok(())
 	}
 
 	/// Writes the drain heartbeat beside this node's row, in the transaction

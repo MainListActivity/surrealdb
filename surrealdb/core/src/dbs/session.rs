@@ -252,6 +252,14 @@ pub struct Session {
 	/// When true, EXPLAIN ANALYZE output omits elapsed durations, making
 	/// output deterministic for testing.
 	pub redact_volatile_explain_attrs: bool,
+	/// The auth-revocation generations this session was stamped with at
+	/// authentication time, keyed by canonical principal string (see
+	/// [`crate::iam::revocation`]). In memory only: it is never written into
+	/// the durable session copy, so a session loaded from one is unstamped —
+	/// the conservative answer, which matches a revocation rather than
+	/// missing it.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub auth_revocations: Vec<(String, uuid::Uuid)>,
 }
 
 /// Completes one level of signin or signup credentials, which name it under
@@ -426,6 +434,7 @@ impl Session {
 			exp: None,
 			variables: Default::default(),
 			redact_volatile_explain_attrs: false,
+			auth_revocations: Vec::new(),
 		}
 	}
 
@@ -583,6 +592,9 @@ pub(crate) fn restore_session(durable: DurableSession) -> Result<Session> {
 			.map(|(k, v)| Ok((k.into_string(), convert_value_to_public_value(v)?)))
 			.collect::<Result<PublicVariables>>()?,
 		redact_volatile_explain_attrs: durable.redact_volatile_explain_attrs,
+		// The stamp never leaves memory: a restored session is unstamped, the
+		// conservative answer for revocation matching.
+		auth_revocations: Vec::new(),
 	})
 }
 

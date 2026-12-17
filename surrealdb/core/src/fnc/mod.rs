@@ -48,6 +48,7 @@ pub use surrealdb_runtime::{
 };
 #[cfg(not(feature = "collate"))]
 pub mod array;
+pub mod auth_revoke;
 pub mod crypto;
 #[cfg(not(feature = "geo"))]
 pub mod geo;
@@ -592,6 +593,8 @@ pub async fn asynchronous(
 		"eval::surql" => eval::surql((ctx, opt, doc)).await,
 		"eval::gql" => eval::gql((ctx, opt, doc)).await,
 		//
+		"auth::revoke_record" => auth_revoke::revoke_record((ctx, opt)).await,
+		"auth::revoke_subject" => auth_revoke::revoke_subject((ctx, opt)).await,
 		"array::all" => array::all(Some(&ev)).await,
 		"array::any" => array::any(Some(&ev)).await,
 		"array::every" => array::all(Some(&ev)).await,

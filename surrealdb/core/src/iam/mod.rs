@@ -12,6 +12,7 @@ pub mod issue;
 #[cfg(feature = "jwks")]
 pub mod jwks;
 pub mod reset;
+pub mod revocation;
 pub mod signin;
 pub mod signup;
 pub mod token;

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::close_code::AGAIN;
-use axum::extract::ws::{CloseFrame, Message};
+use axum::extract::ws::{CloseFrame, Message, close_code};
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures::stream::FuturesUnordered;
@@ -263,6 +263,45 @@ impl Websocket {
 		rpc.set_session(id, Arc::new(RwLock::new(session)));
 		// Add this WebSocket to the list
 		state.web_sockets.write().await.insert(id, Arc::clone(&rpc));
+		// Registration-side revocation re-check: a revocation scan can only see
+		// connections already in `web_sockets`, so a revocation committed while
+		// this connection was being established — authenticated before the
+		// revocation, registered after its scan — is caught here, where the
+		// fresh read is newer than any scan that missed the connection. See
+		// `iam::revocation::verify_session_stamp`.
+		{
+			let session_ref = rpc.sessions.get(&id);
+			if let Some(session_ref) = session_ref {
+				let session = session_ref.read().await;
+				let stamped = !session.auth_revocations.is_empty()
+					|| (session.rd.is_some() || session.tk.is_some());
+				if stamped {
+					match surrealdb_core::iam::revocation::verify_session_stamp(
+						&rpc.datastore,
+						&session,
+					)
+					.await
+					{
+						Ok(true) => {}
+						Ok(false) => {
+							info!(
+								"closing connection registered across an auth revocation of its principal"
+							);
+							drop(session);
+							let frame = CloseFrame {
+								code: close_code::POLICY,
+								reason: "The authentication for this connection was revoked".into(),
+							};
+							let _ = rpc.channel.try_send(Message::Close(Some(frame)));
+							rpc.cancel_all();
+						}
+						Err(err) => {
+							debug!("auth revocation registration check failed: {err}");
+						}
+					}
+				}
+			}
+		}
 		// Emit a session connect event so observability sinks can track
 		// simultaneous connections without consulting the datastore.
 		// `MetricsObserver::on_session_event` increments

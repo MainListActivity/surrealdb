@@ -213,6 +213,23 @@ keyspace! {
 		write_barrier_target = ["!wt", @, seq: u64, @, ns: NamespaceId, db: DatabaseId, tb: Table]
 			=> ();
 
+		/// The auth-revocation frontier: a fresh uuid written by every revocation
+		/// transaction, anywhere in the datastore. It is a dirty flag, not a
+		/// ordering token — a node whose heartbeat reads a value different from
+		/// the one it last saw scans the outbox (`!ro`) for what it missed. Two
+		/// concurrent revocations blind-write different uuids and either survivor
+		/// answers "something changed", which is all the key is asked.
+		auth_revocation_frontier = ["!rv"] => Vec<u8>;
+
+		/// One auth-revocation event, keyed by its time-ordered id so a scan
+		/// reads events in write order and a node's cursor is the last key it
+		/// applied. Entries are pruned by the writer of each new one past
+		/// [`crate::values::auth_revocation::AUTH_REVOCATION_OUTBOX_RETENTION_MS`]:
+		/// they exist only to reach nodes that are up but missed the push, and a
+		/// node that restarts holds no connections older than its boot.
+		auth_revocation_outbox = ["!ro", @, uid: Uuid]
+			=> crate::values::auth_revocation::AuthRevocationFact;
+
 		/// A durable session.
 		session = ["!se", @, id: Uuid] => crate::values::session::DurableSession;
 
@@ -381,6 +398,16 @@ keyspace! {
 				/// no shareable snapshot, and its readers load through their own
 				/// transaction.
 				catalog_version = ["!cv", @, tb: Table] => crate::values::catalog_version::CatalogVersion;
+
+			/// The revocation state of one principal within this database,
+			/// keyed by its canonical string: `r:<record-sql>` for a record
+			/// identity, `s:<access>:<subject>` for a JWT subject within one
+			/// access method. Rewritten with a fresh generation by every
+			/// revocation of the principal, in the transaction that carries
+			/// the business change. Scoped per database, so revoking a person
+			/// in one workspace never matches their sessions in another.
+			auth_revocation = ["!ar", @, principal: Str]
+				=> crate::values::auth_revocation::AuthRevocationState;
 
 				/// The highest layout generation minted for table `tb` of this
 				/// database. Keyed by name, at the database level, so a

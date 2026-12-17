@@ -540,6 +540,17 @@ pub struct CommitTriggers {
 	/// a flush drains this set into the durable queue: the fold drain's own
 	/// at its start, or one a host runs on a datastore that does not drain.
 	graph_fold_observations: Mutex<HashSet<GraphFoldScope>>,
+	/// The auth-revocation broadcast of this datastore. Lazily created so the
+	/// channel exists only on a datastore someone subscribes to or publishes
+	/// through; a send with no receivers is dropped, which is correct: nodes
+	/// that miss the broadcast recover through the outbox the next heartbeat
+	/// points them at.
+	auth_revocation_broadcast:
+		std::sync::OnceLock<tokio::sync::broadcast::Sender<AuthRevocationSignal>>,
+	/// The auth-revocation frontier this datastore's heartbeat last read, so
+	/// the heartbeat can tell a changed frontier from a repeated one without
+	/// remembering it across transactions itself.
+	auth_revocation_frontier_seen: Mutex<Option<uuid::Uuid>>,
 	/// Work the next commit through this datastore runs once its pending-state guards
 	/// are covered and before its storage commit, as the tests of a commit that
 	/// stalls there need.
@@ -558,6 +569,24 @@ pub struct CommitTriggers {
 	commit_applied_unknown: Mutex<Option<Option<BeforeCommitHook>>>,
 }
 
+/// What the auth-revocation broadcast carries.
+///
+/// `Facts` are revocations committed on this datastore, for the fast path.
+/// `Rescan` means the heartbeat read a frontier this datastore had not seen —
+/// a revocation committed somewhere else — and receivers should read the
+/// outbox. `HeartbeatOk` rearms the fail-closed timer: a node whose membership
+/// heartbeat keeps failing can no longer learn revocations and must close its
+/// user connections rather than keep serving them.
+#[derive(Clone, Debug)]
+pub enum AuthRevocationSignal {
+	/// Revocation facts committed on this datastore.
+	Facts(std::sync::Arc<Vec<crate::values::auth_revocation::AuthRevocationFact>>),
+	/// The frontier moved somewhere this datastore did not publish.
+	Rescan,
+	/// One membership heartbeat committed.
+	HeartbeatOk,
+}
+
 /// Work a test runs inside a commit, between its covering of pending-state guards and
 /// its storage commit ([`CommitTriggers::set_before_commit_hook`]).
 #[cfg(any(test, feature = "test-hooks"))]
@@ -572,6 +601,61 @@ impl CommitTriggers {
 	/// Count one commit that queued async events, after the commit.
 	pub fn async_event_queued(&self) {
 		self.async_events_queued.fetch_add(1, Ordering::Release);
+	}
+
+	/// The broadcast sender, created on first use.
+	fn auth_revocation_sender(&self) -> &tokio::sync::broadcast::Sender<AuthRevocationSignal> {
+		self.auth_revocation_broadcast.get_or_init(|| tokio::sync::broadcast::channel(256).0)
+	}
+
+	/// Subscribe to this datastore's auth-revocation signals. A lagged
+	/// receiver must rescan: the signals it missed are exactly the ones the
+	/// outbox carries.
+	pub fn subscribe_auth_revocations(
+		&self,
+	) -> tokio::sync::broadcast::Receiver<AuthRevocationSignal> {
+		self.auth_revocation_sender().subscribe()
+	}
+
+	/// Publish revocation facts a commit of this datastore landed.
+	pub fn publish_auth_revocations(
+		&self,
+		facts: Vec<crate::values::auth_revocation::AuthRevocationFact>,
+	) {
+		let _ = self
+			.auth_revocation_sender()
+			.send(AuthRevocationSignal::Facts(std::sync::Arc::new(facts)));
+	}
+
+	/// Ask receivers to rescan the revocation outbox: the heartbeat read a
+	/// frontier this datastore had not seen.
+	pub fn signal_auth_revocation_rescan(&self) {
+		let _ = self.auth_revocation_sender().send(AuthRevocationSignal::Rescan);
+	}
+
+	/// Report one successful membership heartbeat, rearming the receivers'
+	/// fail-closed timers.
+	pub fn signal_heartbeat_ok(&self) {
+		let _ = self.auth_revocation_sender().send(AuthRevocationSignal::HeartbeatOk);
+	}
+
+	/// The frontier the heartbeat last read, and the cell it writes the new
+	/// one into.
+	pub fn auth_revocation_frontier_seen(&self) -> &Mutex<Option<uuid::Uuid>> {
+		&self.auth_revocation_frontier_seen
+	}
+
+	/// Record the frontier a heartbeat just read, answering whether it
+	/// changed since the previous observation. The rescan is signalled only
+	/// on change, so a quiet cluster pays one point read per heartbeat and
+	/// nothing more.
+	pub fn observe_auth_revocation_frontier(&self, frontier: Option<uuid::Uuid>) -> bool {
+		let mut seen = self.auth_revocation_frontier_seen.lock();
+		let changed = *seen != frontier;
+		if changed {
+			*seen = frontier;
+		}
+		changed
 	}
 
 	/// How many commits have queued async events so far.

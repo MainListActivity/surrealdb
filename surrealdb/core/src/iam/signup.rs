@@ -86,6 +86,23 @@ pub async fn signup(
 	session: &mut Session,
 	vars: PublicVariables,
 ) -> Result<Token> {
+	let issued = signup_inner(kvs, session, vars).await;
+	if issued.is_ok() {
+		crate::iam::revocation::stamp_session(
+			kvs,
+			session,
+			crate::iam::revocation::IssueTime::NotApplicable,
+		)
+		.await?;
+	}
+	issued
+}
+
+async fn signup_inner(
+	kvs: &Datastore,
+	session: &mut Session,
+	vars: PublicVariables,
+) -> Result<Token> {
 	// Parse the specified variables
 	let ns = vars.get("NS").or_else(|| vars.get("ns")).cloned();
 	let db = vars.get("DB").or_else(|| vars.get("db")).cloned();
