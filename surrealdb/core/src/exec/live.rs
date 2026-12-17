@@ -373,8 +373,13 @@ mod tests {
 		assert_eq!(table_occurrences[0].name, tb);
 		tx.cancel().await.unwrap();
 
-		// Validate notification
-		let notification = recv.recv().await.unwrap();
+		// Validate notification. The inline engine stamps every notification
+		// with the stable event id the recheck and the peer relay deduplicate
+		// on; it is a random uuid here, so the comparison zeroes it after
+		// pinning its presence.
+		let mut notification = recv.recv().await.unwrap();
+		assert!(notification.event_id.is_some(), "the inline engine stamps the event id");
+		notification.event_id = None;
 		assert_eq!(
 			notification,
 			PublicNotification::new(

@@ -11,6 +11,7 @@ use crate::val::{Datetime, Value};
 
 mod api;
 mod array;
+mod auth;
 mod bytes;
 mod crypto;
 mod duration;
@@ -45,6 +46,7 @@ impl_module_def!(
 	"", // root path
 	"api" => (api::Package),
 	"array" => (array::Package),
+	"auth" => (auth::Package),
 	"bytes" => (bytes::Package),
 	"count" => run,
 	"crypto" => (crypto::Package),

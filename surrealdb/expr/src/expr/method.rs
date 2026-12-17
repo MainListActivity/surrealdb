@@ -311,7 +311,14 @@ pub fn is_builtin_method(name: &str) -> bool {
 /// Both `read_only` predicates and the planner's access-mode choice ask this
 /// one, so a builtin added to any of them is added to all three.
 pub fn is_writer_builtin(name: &str) -> bool {
-	matches!(name, "api::invoke" | "eval::gql" | "eval::surql")
+	matches!(
+		name,
+		"api::invoke"
+			| "eval::gql"
+			| "eval::surql"
+			| "auth::revoke_record"
+			| "auth::revoke_subject"
+	)
 }
 
 /// The builtins that leave something behind once the statement is done: a write
@@ -342,6 +349,8 @@ pub fn mutates_state_builtin(name: &str) -> bool {
 /// mutate" — the permissive direction.
 const MUTATING: &[&str] = &[
 	"api::invoke",
+	"auth::revoke_record",
+	"auth::revoke_subject",
 	"eval::gql",
 	"eval::surql",
 	"file::copy",
