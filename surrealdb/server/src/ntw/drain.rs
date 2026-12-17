@@ -31,7 +31,7 @@ pub(super) async fn admission(
 			request.uri().path(),
 			PATH | crate::live_peer::PATH
 				| crate::ntw::catalog_mode::PATH
-			| crate::ntw::capabilities_endpoint::PATH
+				| crate::ntw::capabilities_endpoint::PATH
 				| "/ready" | "/health"
 				| "/status" | "/metrics"
 		) {
