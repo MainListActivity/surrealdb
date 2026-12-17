@@ -322,7 +322,15 @@ if [ "$run_build_part" = 0 ]; then
   log "阶段 4b: package-only 跳过"
 elif [ -n "$EXT_ARM64_BIN" ]; then
   log "阶段 4b: 外部 arm64 供给——测试二进制证据归外部产出方，本段跳过并如实记录"
-  echo "external-arm64: contract test binaries not built locally" > "$ARTIFACTS/arm64-contract-tests.SKIPPED.txt"
+  mkdir -p "$ARTIFACTS/arm64-contract-tests"
+  echo "external-arm64: contract test binaries not built locally" > "$ARTIFACTS/arm64-contract-tests/SKIPPED.txt"
+  cat > "$ARTIFACTS/arm64-contract-tests/README.md" <<'EOFREADME'
+# arm64 契约测试二进制
+
+本候选的 arm64 二进制由外部供给；本流水线未重新交叉编译契约测试二进制。
+此外部供给事实必须记入 EVIDENCE-LEVELS.md，不能把 x86 或其他机器的证据冒充为本地产出。
+EOFREADME
+  ( cd "$ARTIFACTS" && tar -zcf arm64-contract-tests.tar.gz arm64-contract-tests )
 elif [ ! -f "$WORKDIR/testbin.done" ]; then
   log "阶段 4b: 交叉编译 arm64 契约测试二进制（tikv 契约+写静默）"
   rc=0
@@ -658,15 +666,27 @@ EOF
 }
 
 # 诚实性标注：证据等级写入 receipt 附属文件
-cat > "$ARTIFACTS/EVIDENCE-LEVELS.md" <<EOF
+if [ "$SKIP_TESTS" = "0" ]; then
+  cat > "$ARTIFACTS/EVIDENCE-LEVELS.md" <<EOF
 # 证据等级如实标注（local pipeline, $GIT_SHA）
 
 - 全量测试在 x86_64 原生运行；arm64 语义未直接验证
 - arm64 运行证据仅来自 qemu-user 冒烟（boot/version/ready/capabilities/distro-compat）；
   qemu-user 不保真多核内存序——写屏障并发协议 arm64 原子行为证据缺席
 - 无 keyless 签名、无 SLSA provenance（无 Actions OIDC 无法签发，未伪造）
-- 供应链断言强度低于 Actions 时代；依赖 dbe 独立复验收口
+- 供应链断言强度低于 Actions 时代；依赖独立复验收口
 EOF
+else
+  cat > "$ARTIFACTS/EVIDENCE-LEVELS.md" <<EOF
+# 证据等级如实标注（local pipeline, $GIT_SHA）
+
+- 本轮流水线以 --skip-tests 运行；receipt 不声称全量测试，qa-logs 只含实际执行项
+- arm64 运行证据仅来自 qemu-user 冒烟（boot/version/ready/capabilities/distro-compat）；
+  qemu-user 不保真多核内存序——写屏障并发协议 arm64 原子行为证据缺席
+- 无 keyless 签名、无 SLSA provenance（无 Actions OIDC 无法签发，未伪造）
+- 供应链断言强度低于 Actions 时代；依赖独立复验收口
+EOF
+fi
 
 # 裸二进制入资产（生产回执闸②与 surreal_ck quality-gate 都直接需要可执行文件哈希）
 for platform in amd64 arm64; do
