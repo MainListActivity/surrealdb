@@ -149,3 +149,88 @@ async fn catalog_mode_concurrent_ddl_never_reads_a_stale_listing() {
 		"the listing after the switch must not miss the concurrently committed table"
 	);
 }
+
+#[tokio::test]
+async fn multiwriter_layouts_track_a_peers_committed_catalog_writes() {
+	let ds = ds_with_ns_db().await;
+	let owner = Session::owner().with_ns("test").with_db("test");
+	let peer = ds.fork_for_test_as_another_process(Uuid::new_v4());
+	for res in
+		ds.execute("DEFINE TABLE t SCHEMAFULL; DEFINE FIELD a ON t;", &owner, None).await.unwrap()
+	{
+		res.result.unwrap();
+	}
+	// The multi-writer reading answers a table's layouts across transactions
+	// from a cache keyed by the table's catalog version. Writing and reading a
+	// row here fills that cache with the layouts of the first version.
+	ds.set_catalog_mode(false).await.unwrap();
+	for res in ds.execute("CREATE t SET a = 1; SELECT * FROM t;", &owner, None).await.unwrap() {
+		res.result.unwrap();
+	}
+	// The peer's field definition mints a generation and stamps a new catalog
+	// version in its commit; its row is written in that generation.
+	for res in peer.execute("DEFINE FIELD b ON t;", &owner, None).await.unwrap() {
+		res.result.unwrap();
+	}
+	for res in peer.execute("CREATE t SET a = 2, b = 5;", &owner, None).await.unwrap() {
+		res.result.unwrap();
+	}
+	// A transaction of this datastore reads the version the peer stamped, so
+	// the layouts cached under the first version do not answer it: served the
+	// first version, the peer's row would fail as written in a generation the
+	// layouts do not list, and the field would never read back.
+	let mut res = ds.execute("SELECT * FROM t WHERE a = 2;", &owner, None).await.unwrap();
+	let json = res.remove(0).result.unwrap().into_json_value().to_string();
+	assert!(json.contains("\"b\":5"), "the peer's row reads back through the new layouts: {json}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multiwriter_concurrent_ddl_and_writes_never_serve_stale_layouts() {
+	let ds = ds_with_ns_db().await;
+	let owner = Session::owner().with_ns("test").with_db("test");
+	let peer = std::sync::Arc::new(ds.fork_for_test_as_another_process(Uuid::new_v4()));
+	for res in
+		ds.execute("DEFINE TABLE t SCHEMAFULL; DEFINE FIELD a ON t;", &owner, None).await.unwrap()
+	{
+		res.result.unwrap();
+	}
+	ds.set_catalog_mode(false).await.unwrap();
+
+	// One task commits field definitions from the peer while the other writes
+	// and reads rows here. Every write transaction must plan against the
+	// catalog versions in commit order: a read served layouts from before a
+	// committed mint fails to decode the rows written since.
+	let ddl = {
+		let peer = std::sync::Arc::clone(&peer);
+		let owner = owner.clone();
+		tokio::spawn(async move {
+			for round in 0..20 {
+				let sql = format!("DEFINE FIELD f{round} ON t;");
+				for res in peer.execute(&sql, &owner, None).await.unwrap() {
+					res.result.unwrap();
+				}
+			}
+		})
+	};
+	let writes = {
+		let ds = std::sync::Arc::clone(&ds);
+		let owner = owner.clone();
+		tokio::spawn(async move {
+			for round in 0..20 {
+				let sql = format!("CREATE t SET a = {round};");
+				for res in ds.execute(&sql, &owner, None).await.unwrap() {
+					res.result.unwrap();
+				}
+				let mut res = ds.execute("SELECT * FROM t;", &owner, None).await.unwrap();
+				res.remove(0).result.unwrap();
+			}
+		})
+	};
+	ddl.await.unwrap();
+	writes.await.unwrap();
+	let mut res = ds.execute("SELECT * FROM t;", &owner, None).await.unwrap();
+	let json = res.remove(0).result.unwrap().into_json_value().to_string();
+	for round in 0..20 {
+		assert!(json.contains(&format!("\"a\":{round}")), "every committed row reads back: {json}");
+	}
+}
