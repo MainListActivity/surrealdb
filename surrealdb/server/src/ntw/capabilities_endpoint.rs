@@ -34,7 +34,7 @@ struct Features {
 async fn handler(Extension(_state): Extension<AppState>) -> Json<Features> {
 	Json(Features {
 		version: format!("{PKG_NAME}-{}", *PKG_VERSION),
-		auth_revocation: false,
+		auth_revocation: true,
 		catalog_mode: true,
 		fix_environment_config: true,
 	})

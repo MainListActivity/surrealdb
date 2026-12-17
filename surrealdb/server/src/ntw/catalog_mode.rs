@@ -88,7 +88,7 @@ async fn switch(
 		// them has closed before it may start a second writer.
 		while app.datastore.sole_epoch_open() > 0 {
 			let remaining = budget.checked_sub(started.elapsed());
-			if !remaining.is_some_and(|left| left > Duration::ZERO) {
+			if remaining.is_none_or(|left| left <= Duration::ZERO) {
 				break;
 			}
 			tokio::time::sleep(Duration::from_millis(100).min(remaining.unwrap_or_default())).await;
