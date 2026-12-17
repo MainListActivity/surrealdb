@@ -51,6 +51,7 @@ pub(crate) mod obs {
 }
 
 pub mod absence;
+pub mod auth_revocation;
 pub mod cache;
 pub mod catalog_reads;
 pub mod clock;

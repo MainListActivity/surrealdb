@@ -711,6 +711,7 @@ fn renews_authentication(before: &Session, after: &Session) -> bool {
 		db,
 		variables,
 		redact_volatile_explain_attrs,
+		auth_revocations: _,
 	} = after;
 	after != before
 		&& same_identity(before, after)
@@ -731,7 +732,8 @@ fn renews_authentication(before: &Session, after: &Session) -> bool {
 /// A field the request left as it was keeps the stored value, so a change made
 /// elsewhere survives; a field the request changed takes the request's value.
 /// Fields that only change together move together: the authentication state
-/// (`au`, `ac`, `tk`, `rd`, `data`, `exp`) is set as one by signin, signup,
+/// (`au`, `ac`, `tk`, `rd`, `data`, `exp`, and the revocation stamp, which a
+/// (re-)authentication writes with the rest) is set as one by signin, signup,
 /// authenticate, invalidate and reset, and the selected namespace and database
 /// by `use`, so a principal or a selection is never assembled from parts of
 /// two. Variables merge per name.
@@ -766,6 +768,7 @@ fn merge_session_changes(before: &Session, ours: Session, theirs: Session) -> Se
 		exp,
 		variables,
 		redact_volatile_explain_attrs,
+		auth_revocations,
 	} = ours;
 	let Session {
 		au: their_au,
@@ -782,6 +785,7 @@ fn merge_session_changes(before: &Session, ours: Session, theirs: Session) -> Se
 		exp: their_exp,
 		variables: their_variables,
 		redact_volatile_explain_attrs: their_redact_volatile_explain_attrs,
+		auth_revocations: their_auth_revocations,
 	} = theirs;
 	let auth_changed = au != before.au
 		|| ac != before.ac
@@ -789,10 +793,10 @@ fn merge_session_changes(before: &Session, ours: Session, theirs: Session) -> Se
 		|| rd != before.rd
 		|| data != before.data
 		|| exp != before.exp;
-	let (au, ac, tk, rd, data, exp) = if auth_changed {
-		(au, ac, tk, rd, data, exp)
+	let (au, ac, tk, rd, data, exp, auth_revocations) = if auth_changed {
+		(au, ac, tk, rd, data, exp, auth_revocations)
 	} else {
-		(their_au, their_ac, their_tk, their_rd, their_data, their_exp)
+		(their_au, their_ac, their_tk, their_rd, their_data, their_exp, their_auth_revocations)
 	};
 	let (ns, db) = if identity_changed || ns != before.ns || db != before.db {
 		(ns, db)
@@ -847,6 +851,7 @@ fn merge_session_changes(before: &Session, ours: Session, theirs: Session) -> Se
 		} else {
 			their_redact_volatile_explain_attrs
 		},
+		auth_revocations,
 	}
 }
 

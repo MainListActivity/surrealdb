@@ -94,6 +94,27 @@ pub async fn signin(
 	session: &mut Session,
 	vars: PublicVariables,
 ) -> Result<Token> {
+	let issued = signin_inner(kvs, session, vars).await;
+	if issued.is_ok() {
+		// A credential signin is fresh proof, so no revocation-time check
+		// applies; the stamp is what lets a later revocation tell this session
+		// from the ones it closes. A failed stamp fails the signin rather than
+		// leaving an unmatchable session behind.
+		crate::iam::revocation::stamp_session(
+			kvs,
+			session,
+			crate::iam::revocation::IssueTime::NotApplicable,
+		)
+		.await?;
+	}
+	issued
+}
+
+async fn signin_inner(
+	kvs: &Datastore,
+	session: &mut Session,
+	vars: PublicVariables,
+) -> Result<Token> {
 	// Parse the specified variables
 	let ns = vars.get("NS").or_else(|| vars.get("ns")).cloned();
 	let db = vars.get("DB").or_else(|| vars.get("db")).cloned();

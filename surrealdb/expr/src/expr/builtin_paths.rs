@@ -35,6 +35,8 @@ pub static PATHS: phf::Map<UniCase<&'static str>, PathEntry> = phf_map! {
 		UniCase::ascii("api::res::header") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("api::res::headers") => (PathKind::Function, None, FIRST),
 		//
+		UniCase::ascii("auth::revoke_record") => (PathKind::Function, None, FIRST),
+		UniCase::ascii("auth::revoke_subject") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("array::add") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("array::all") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("array::any") => (PathKind::Function, None, FIRST),

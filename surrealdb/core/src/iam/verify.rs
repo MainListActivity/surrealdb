@@ -277,7 +277,22 @@ pub async fn token(kvs: &Datastore, session: &mut Session, token: &str) -> Resul
 	// Decode the token without verifying to extract routing claims
 	let token_data = decode_claims_unverified(token)?;
 	let token_exp = token_data.claims.exp;
+	let iat = token_data.claims.iat;
 	token_principal(kvs, session, token, token_data).await?;
+	// Stamp the session with its principals' revocation generations and refuse
+	// a token that cannot provably have been issued after a revocation of its
+	// principal. Runs after the principal has settled, so a failure leaves the
+	// session in the state the failed authentication answer implies — the
+	// caller drops it as it does any refused authentication.
+	crate::iam::revocation::stamp_session(
+		kvs,
+		session,
+		match iat {
+			Some(iat) => crate::iam::revocation::IssueTime::At(iat),
+			None => crate::iam::revocation::IssueTime::Missing,
+		},
+	)
+	.await?;
 	if let Some(token_exp) = token_exp {
 		session.exp = Some(session.exp.map_or(token_exp, |exp| exp.min(token_exp)));
 	}

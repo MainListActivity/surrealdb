@@ -7,6 +7,7 @@ pub mod aggregates;
 #[cfg(feature = "api")]
 mod api;
 mod array;
+mod auth;
 mod bytes;
 mod count;
 mod crypto;
@@ -107,6 +108,7 @@ static REST_SCALARS: &[&[&dyn ScalarFunction]] = &[
 	search::SCALARS,
 	#[cfg(not(feature = "search"))]
 	disabled::SEARCH,
+	auth::SCALARS,
 	sequence::SCALARS,
 	sleep::SCALARS,
 ];

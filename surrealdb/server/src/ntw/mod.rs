@@ -181,6 +181,7 @@ pub fn community_router(exclude: &[&str]) -> Router<Arc<RpcState>> {
 		.merge(capabilities::router())
 		.merge(drain::router())
 		.merge(crate::live_peer::router())
+		.merge(crate::revoke::router())
 		.merge(health::router());
 	if !exclude.contains(&"/ready") {
 		router = router.merge(ready::router());
@@ -738,6 +739,19 @@ impl SurrealRouter {
 		let ct = self.canceller.clone();
 		tokio::spawn(async move { notifications(notify, state, ct).await })
 	}
+
+	/// Spawn the auth-revocation enforcement task.
+	///
+	/// Like [`spawn_notifications`](SurrealRouter::spawn_notifications) this
+	/// is called by [`init`] / [`init_with_metrics`]; embedders using
+	/// [`SurrealRouter::build`] directly must call it themselves, or
+	/// revocations commit but no connection on this node is closed for them.
+	pub fn spawn_auth_revocations(&self) -> JoinHandle<()> {
+		let ds = Arc::clone(&self.datastore);
+		let state = Arc::clone(&self.rpc_state);
+		let ct = self.canceller.clone();
+		tokio::spawn(async move { crate::revoke::watch(ds, state, ct).await })
+	}
 }
 
 /// Initialize and start the HTTP server.
@@ -805,6 +819,7 @@ pub async fn init_with_metrics<F: RouterFactory>(
 
 	// Spawn the notification delivery task
 	surreal.spawn_notifications();
+	surreal.spawn_auth_revocations();
 
 	// Extract the router for serving
 	let axum_app = surreal.into_router();

@@ -1075,8 +1075,20 @@ pub async fn init<C: TransactionBuilderFactory>(
 		.with_notify(send.clone())
 		.with_shutdown_cancel(canceller.clone())
 		.with_observer(observer);
+	let mut endpoint_published = false;
 	let builder = if let Some((endpoint, broker)) = crate::live_peer::configure(&opt.path, send)? {
+		endpoint_published = true;
 		builder.with_live_peer_endpoint(endpoint).with_live_query_broker(broker)
+	} else {
+		builder
+	};
+
+	// The auth-revocation push shares the node-catalog endpoint publication
+	// with the LIVE peer relay: one internal endpoint per node, several
+	// internal paths behind it.
+	let revoke_endpoint = crate::revoke::configure()?;
+	let builder = if !endpoint_published && let Some(endpoint) = revoke_endpoint {
+		builder.with_live_peer_endpoint(endpoint)
 	} else {
 		builder
 	};
