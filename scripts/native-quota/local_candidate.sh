@@ -210,6 +210,17 @@ elif [ "$SKIP_TESTS" = "0" ]; then
     cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test native_quota_backends mem::quota_ -- --test-threads=1
   '
   run_qa language-tests cargo make ci-lang-test-mem
+  # 上游 CI 把套件分 6 片跑在 16 核上，本机不分片全量跑必须放宽 nextest 的
+  # 60m 全局超时（基础设施时限，不改任何测试语义与判定）。只补丁归档检出，
+  # 不动候选提交内容。
+  sed -i 's/^global-timeout = "60m"$/global-timeout = "12h"/' "$SRC/.config/nextest.toml"
+  grep -q 'global-timeout = "12h"' "$SRC/.config/nextest.toml" || die "nextest 超时补丁未生效"
+  # test-threads 显式定为 8 与本机核数一致：CI 在 16 核上跑默认 16 线程，
+  # 即线程数等于核数；超订（16 线程/8 核）实证会让带 1s 查询超时和工作窃取
+  # 时序断言的测试全部重试失败，串行复测则秒过。这不是测试缺陷。
+  grep -q 'test-threads' "$SRC/.config/nextest.toml" || \
+    sed -i 's/^global-timeout = "12h"$/global-timeout = "12h"\ntest-threads = 8/' "$SRC/.config/nextest.toml"
+  grep -q 'test-threads = 8' "$SRC/.config/nextest.toml" || die "nextest 并行度补丁未生效"
   run_qa workspace-tests cargo make ci-workspace-test
   # 测试二进制 95% 是调试信息（实证 234M→11M）：rc=0 落盘后全部 strip，
   # 否则本机磁盘撑不住后续阶段。cargo 指纹校验不读输出内容，strip 不触发重编译。
