@@ -82,6 +82,23 @@ pub enum Error {
 	#[error("The key being inserted is too large")]
 	TransactionKeyTooLarge,
 
+	/// One mutation exceeds the configured single-mutation size limit.
+	///
+	/// Raised before the write is buffered, so the caller sees the refusal at
+	/// the write that is too large rather than as TiKV's opaque
+	/// raft-entry rejection at commit. The limit mirrors the cluster's
+	/// raft-entry-max-size and is configured with
+	/// `SURREAL_TIKV_MUTATION_SIZE_LIMIT`.
+	#[error(
+		"A single mutation of {size} bytes exceeds the limit of {limit} bytes: the value is too large to write"
+	)]
+	MutationTooLarge {
+		/// The mutation's key plus value size in bytes.
+		size: usize,
+		/// The configured single-mutation limit in bytes.
+		limit: usize,
+	},
+
 	/// A transaction conflict occurred and the operation should be retried
 	#[error("Transaction conflict: {0}. This transaction can be retried")]
 	TransactionConflict(String),
