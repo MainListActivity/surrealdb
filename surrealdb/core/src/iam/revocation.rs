@@ -56,12 +56,12 @@ pub(crate) fn session_principals(session: &Session) -> Vec<String> {
 	{
 		out.push(subject_principal(access, &sub));
 	}
-	// A credential signin carries no access method: its token's `id` claim is
-	// the user name it authenticated with, so the removal of that user answers
-	// for the session.
+	// A credential signin carries no access method: its token's `ID` claim
+	// (the JWT claim names are upper-case) is the user name it authenticated
+	// with, so the removal of that user answers for the session.
 	if session.ac.is_none()
 		&& let Some(PublicValue::Object(claims)) = &session.tk
-		&& let Some(PublicValue::String(id)) = claims.get("id")
+		&& let Some(PublicValue::String(id)) = claims.get("ID")
 	{
 		out.push(user_principal(id));
 	}
@@ -295,6 +295,28 @@ mod tests {
 			"user",
 			PublicValue::RecordId(surrealdb_types::RecordId::new("user", "one")),
 		)
+	}
+
+	#[test]
+	fn credential_session_principal_reads_the_uppercase_id_claim() {
+		// The claims object a credential signin stores on the session spells
+		// the JWT claims upper-case — `ID`, not `id`. A session built that way
+		// must yield its user principal, or the removal of the user answers
+		// for nothing.
+		let mut session = Session::default();
+		session.ns = Some("test".to_string());
+		session.db = Some("test".to_string());
+		session.tk = Some(PublicValue::Object(surrealdb_types::Object::from(
+			std::collections::BTreeMap::from([("ID", PublicValue::String("victim".to_string()))]),
+		)));
+		let principals = session_principals(&session);
+		assert!(
+			principals.contains(&user_principal("victim")),
+			"credential session must yield u:victim, got {principals:?}"
+		);
+		// A root session carries no `ID`: no user principal.
+		let root = Session::default();
+		assert!(!session_principals(&root).iter().any(|p| p.starts_with("u:")));
 	}
 
 	#[test]
