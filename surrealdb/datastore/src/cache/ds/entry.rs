@@ -54,6 +54,10 @@ pub enum Entry {
 	/// A table's generation ring and the row layouts of its generations, as of
 	/// one catalog version.
 	Layouts(Arc<TableLayouts>),
+	/// A table's field definitions, as of one catalog version.
+	Fields(Arc<[surrealdb_catalog::FieldDefinition]>),
+	/// A table's definition, as of one catalog version.
+	Tb(Arc<surrealdb_catalog::TableDefinition>),
 }
 
 impl Entry {
@@ -152,6 +156,26 @@ impl Entry {
 			Ok(v)
 		} else {
 			fail!("Unable to convert type into Entry::Layouts")
+		}
+	}
+	/// Converts this cache entry into a table's definition.
+	/// Fails with a typed internal error if called on a cache entry that is
+	/// not [`Entry::Tb`].
+	pub fn try_into_tb(self) -> Result<Arc<surrealdb_catalog::TableDefinition>> {
+		if let Entry::Tb(v) = self {
+			Ok(v)
+		} else {
+			fail!("Unable to convert type into Entry::Tb")
+		}
+	}
+	/// Converts this cache entry into a table's field definitions.
+	/// Fails with a typed internal error if called on a cache entry that is
+	/// not [`Entry::Fields`].
+	pub fn try_into_fields(self) -> Result<Arc<[surrealdb_catalog::FieldDefinition]>> {
+		if let Entry::Fields(v) = self {
+			Ok(v)
+		} else {
+			fail!("Unable to convert type into Entry::Fields")
 		}
 	}
 }

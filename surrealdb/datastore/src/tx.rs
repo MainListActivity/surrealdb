@@ -7829,6 +7829,40 @@ impl Transaction {
 			self.cache.insert(qey, cache::tx::Entry::Fds(Arc::clone(&val)));
 			return Ok(val);
 		}
+		// The multi-writer reading names no epoch: the fields are a function of
+		// the table's catalog version, as the layouts are, so the entry another
+		// transaction of this node read under the version this transaction
+		// reads is the answer here. The version read is the storage layer's
+		// own, declared unsealed as in `table_layouts`; it is held in the
+		// transaction cache, so it costs one point read per table per
+		// transaction whatever else validates against it.
+		if self.epoch_catalog().is_none() && self.triggers.ds_cache().is_some() {
+			let catalog_version =
+				crate::catalog_reads::sealed(false, self.catalog_version(ns, db, tb)).await?;
+			if let Some(catalog_version) = catalog_version {
+				let ds_cache = self.triggers.ds_cache().expect("checked above");
+				let lookup = crate::cache::ds::Lookup::Fields(ns, db, tb.as_str(), catalog_version);
+				if let Some(entry) = ds_cache.get(&lookup) {
+					let val = entry.try_into_fields()?;
+					self.cache.insert(qey, cache::tx::Entry::Fds(Arc::clone(&val)));
+					return Ok(val);
+				}
+				let val = self.load_tb_fields(ns, db, tb).await?;
+				ds_cache.insert(lookup, crate::cache::ds::Entry::Fields(Arc::clone(&val)));
+				return Ok(val);
+			}
+		}
+		let val = self.load_tb_fields(ns, db, tb).await?;
+		return Ok(val);
+	}
+
+	async fn load_tb_fields(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+	) -> Result<Arc<[catalog::FieldDefinition]>> {
+		let qey = cache::tx::Lookup::Fds(ns, db, tb.as_str());
 		let range = FieldPrefix {
 			ns,
 			db,
@@ -15298,6 +15332,41 @@ impl TableProvider for Transaction {
 					) {
 					self.cache.insert(qey, cache::tx::Entry::Any(def.clone()));
 					return Ok(Some(def));
+				}
+				if version.is_none()
+					&& self.epoch_catalog().is_none()
+					&& self.triggers.ds_cache().is_some()
+				{
+					// The multi-writer reading names no epoch: the definition
+					// is a function of the table's catalog version, as the
+					// layouts are. A table that is not defined has no entry
+					// written of it and nothing is kept, as a read of it
+					// records none.
+					let catalog_version =
+						crate::catalog_reads::sealed(false, self.catalog_version(ns, db, tb))
+							.await?;
+					if let Some(catalog_version) = catalog_version {
+						let ds_cache = self.triggers.ds_cache().expect("checked above");
+						let lookup =
+							crate::cache::ds::Lookup::Tb(ns, db, tb.as_str(), catalog_version);
+						if let Some(entry) = ds_cache.get(&lookup) {
+							let val = entry.try_into_tb()?;
+							self.cache.insert(qey, cache::tx::Entry::Any(Arc::clone(&val) as _));
+							return Ok(Some(val));
+						}
+						let key = TableKey {
+							ns,
+							db,
+							tb: Cow::Borrowed(tb),
+						};
+						let Some(stored) = self.get_key(&key, version).await? else {
+							return Ok(None);
+						};
+						let val = Arc::new(TableDefinition::from_stored(&stored)?);
+						self.cache.insert(qey, cache::tx::Entry::Any(val.clone() as _));
+						ds_cache.insert(lookup, crate::cache::ds::Entry::Tb(Arc::clone(&val)));
+						return Ok(Some(val));
+					}
 				}
 				let key = TableKey {
 					ns,

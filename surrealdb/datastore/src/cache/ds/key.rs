@@ -31,6 +31,11 @@ pub enum Key {
 	/// A cache key for one table's generation ring and row layouts, under one
 	/// catalog version
 	Layouts(NamespaceId, DatabaseId, String, Uuid),
+	/// A cache key for one table's field definitions, under one catalog
+	/// version
+	Fields(NamespaceId, DatabaseId, String, Uuid),
+	/// A cache key for one table's definition, under one catalog version
+	Tb(NamespaceId, DatabaseId, String, Uuid),
 }
 
 impl<'a> From<Lookup<'a>> for Key {
@@ -48,6 +53,8 @@ impl<'a> From<Lookup<'a>> for Key {
 			Lookup::Lvs(a, b, c, d) => Key::Lvs(a, b, c.to_string(), d),
 			Lookup::Ish(a, b, c, d) => Key::Ish(a, b, c.to_string(), d),
 			Lookup::Layouts(a, b, c, d) => Key::Layouts(a, b, c.to_string(), d),
+			Lookup::Fields(a, b, c, d) => Key::Fields(a, b, c.to_string(), d),
+			Lookup::Tb(a, b, c, d) => Key::Tb(a, b, c.to_string(), d),
 		}
 	}
 }
