@@ -158,3 +158,52 @@ async fn live_queries_register_and_kill_while_usage_maintenance_refuses_writes()
 	assert!(matches!(live, Value::Uuid(_)), "expected a live query id, got {}", live.to_sql());
 	query_value(&ds, &format!("KILL {}", live.to_sql()), &database_owner).await;
 }
+
+#[tokio::test]
+async fn a_timed_out_policy_fence_is_taken_over_by_the_next_define() {
+	let ds = Datastore::builder()
+		.with_config(
+			surrealdb_cnf::ConfigMap::empty().with_key_value("quota_write_fence_drain", "true"),
+		)
+		.build_with_path("memory")
+		.await
+		.unwrap();
+	let root = Session::owner();
+	let namespace_owner = Session::for_level(Level::Namespace("tenant".into()), Role::Owner);
+	ds.execute("DEFINE NAMESPACE tenant", &root, None).await.unwrap();
+	ds.execute("DEFINE DATABASE app", &namespace_owner, None).await.unwrap();
+	ds.execute(
+		"DEFINE QUOTA ON DATABASE app RULE ent_records FOR RECORD MATCH REGEX /^ent_/ LIMIT 5",
+		&namespace_owner,
+		None,
+	)
+	.await
+	.unwrap();
+
+	// What a policy change that timed out after committing its maintenance
+	// fence leaves behind: the ledger rebuilding, every write refused, no
+	// owner coming back to finish or undo it.
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
+	let db = tx.get_db_by_name("tenant", "app", None).await.unwrap().unwrap();
+	tx.quota_usage(db.namespace_id, db.database_id).begin_rebuild().await.unwrap();
+	tx.commit().await.unwrap();
+	let read = ds.transaction(TransactionType::Read).await.unwrap();
+	let stuck = read.quota_usage(db.namespace_id, db.database_id).meta().await.unwrap();
+	read.cancel().await.unwrap();
+	assert_eq!(stuck.state, crate::catalog::QuotaUsageState::Rebuilding);
+
+	// The next policy change takes the fence over: it finishes the interrupted
+	// rebuild rather than failing the database read-only forever.
+	ds.execute(
+		"ALTER QUOTA ON DATABASE app EXPECT GENERATION 1 		 SET RULE ent_records FOR RECORD MATCH REGEX /^ent_/ LIMIT 7",
+		&namespace_owner,
+		None,
+	)
+	.await
+	.unwrap();
+	let read = ds.transaction(TransactionType::Read).await.unwrap();
+	let healed = read.quota_usage(db.namespace_id, db.database_id).meta().await.unwrap();
+	read.cancel().await.unwrap();
+	assert_eq!(healed.state, crate::catalog::QuotaUsageState::Ready, "{healed:?}");
+	assert!(healed.staged_epoch.is_none(), "{healed:?}");
+}
