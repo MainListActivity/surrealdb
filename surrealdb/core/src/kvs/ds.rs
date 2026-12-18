@@ -4297,7 +4297,7 @@ impl Datastore {
 	/// through. Both passes resume on their next tick once a heartbeat commits,
 	/// and stale locks are resolved lazily by the readers that meet them in the
 	/// meantime, so skipping costs nothing while the store is down.
-	fn write_fence_lapsed(&self) -> bool {
+	pub(crate) fn write_fence_lapsed(&self) -> bool {
 		self.transaction_factory.write_fence().lapsed()
 	}
 
@@ -4918,6 +4918,17 @@ impl Datastore {
 			self.triggers.signal_auth_revocation_rescan();
 		}
 		Ok(())
+	}
+
+	/// A store-write probe for the revocation failsafe: writes this node's
+	/// heartbeat row under a tight bound, exactly as the membership heartbeat
+	/// does, so a success both proves the store writable and carries the
+	/// heartbeat's revocation side effects (the frontier read and any rescan
+	/// signal). The failsafe uses it to tell "the store is unreachable" from
+	/// "the store answers but no heartbeat has committed" — the first exempts
+	/// its mass-close, the second fires it.
+	pub async fn auth_revocation_probe(&self) -> Result<()> {
+		self.update_node_with_timeout(Duration::from_secs(3), &CancellationToken::new()).await
 	}
 
 	/// Updates this node, bounding each step and explicitly cancelling any
