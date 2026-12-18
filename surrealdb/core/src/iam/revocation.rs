@@ -37,6 +37,11 @@ pub fn subject_principal(access: &str, subject: &str) -> String {
 	format!("s:{access}:{subject}")
 }
 
+/// The canonical principal string of a credential user within its level.
+pub fn user_principal(user: &str) -> String {
+	format!("u:{user}")
+}
+
 /// The principals `session` can be matched by: its record identity where it
 /// has one, and its subject within its access method where the token carries
 /// `sub`. Computed rather than stored, so a session re-authenticated as a
@@ -50,6 +55,15 @@ pub(crate) fn session_principals(session: &Session) -> Vec<String> {
 		&& let Some(sub) = session_token_subject(session)
 	{
 		out.push(subject_principal(access, &sub));
+	}
+	// A credential signin carries no access method: its token's `id` claim is
+	// the user name it authenticated with, so the removal of that user answers
+	// for the session.
+	if session.ac.is_none()
+		&& let Some(PublicValue::Object(claims)) = &session.tk
+		&& let Some(PublicValue::String(id)) = claims.get("id")
+	{
+		out.push(user_principal(id));
 	}
 	out
 }

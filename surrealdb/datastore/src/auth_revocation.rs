@@ -124,6 +124,45 @@ impl Transaction {
 		Ok(fact)
 	}
 
+	/// Write the revocation a database-user deletion implies, in the same
+	/// transaction: the credential's removal and the fact enforcing it share
+	/// one fate, however the deletion was reached. The fact carries the
+	/// catalog names because session matching compares against what sessions
+	/// spell; the ids the key carries are resolved against the catalog the
+	/// transaction already reads.
+	pub async fn revoke_db_user_credential(
+		&self,
+		ns: crate::catalog::NamespaceId,
+		db: crate::catalog::DatabaseId,
+		user: &str,
+	) -> Result<()> {
+		let Some(ns_def) = crate::catalog::providers::NamespaceProvider::all_ns(self, None)
+			.await?
+			.iter()
+			.find(|def| def.namespace_id == ns)
+			.cloned()
+		else {
+			// The namespace is gone in the same transaction — its databases
+			// and sessions go with it, so there is nothing left to enforce.
+			return Ok(());
+		};
+		let Some(db_def) = crate::catalog::providers::DatabaseProvider::all_db(self, ns, None)
+			.await?
+			.iter()
+			.find(|def| def.database_id == db)
+			.cloned()
+		else {
+			return Ok(());
+		};
+		let now_ms = web_time::SystemTime::now()
+			.duration_since(web_time::SystemTime::UNIX_EPOCH)
+			.map(|d| d.as_millis() as u64)
+			.unwrap_or(0);
+		let principal = format!("u:{user}");
+		self.revoke_auth_principal(ns, db, &ns_def.name, &db_def.name, &principal, now_ms).await?;
+		Ok(())
+	}
+
 	/// Delete the outbox entries older than the retention. Bounded by the
 	/// number of expired entries, which the retention caps regardless of how
 	/// many revocations accumulate: every write prunes what its own clock
