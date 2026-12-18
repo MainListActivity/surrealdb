@@ -8622,8 +8622,6 @@ dependencies = [
 [[package]]
 name = "surrealdb-tikv-client"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd26e7f79de5ca80ede8c1d71c8b040a9c451ea6cb50a00918f8ba27472ab11b"
 dependencies = [
  "async-recursion",
  "async-trait",

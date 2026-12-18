@@ -939,3 +939,9 @@ panic = 'unwind'
 # rustc. Worth it for an iterative profiling loop.
 lto = "thin"
 codegen-units = 16
+
+
+# The vendored client carries the heartbeat-resilience patch; see
+# vendor/README.md for what changed and how the patch is dropped.
+[patch.crates-io]
+surrealdb-tikv-client = { path = "vendor/surrealdb-tikv-client" }

@@ -1,0 +1,47 @@
+# vendor/
+
+Vendored dependency sources patched into the build through
+`[patch.crates-io]` in the workspace `Cargo.toml`. Dependencies are
+vendored rather than forked into another repository so the patch, the
+reason for it, and the commit carrying it live in one place.
+
+## surrealdb-tikv-client
+
+Source: crates.io `surrealdb-tikv-client` 0.5.0, verbatim except for the
+changes below. The upstream repository is
+https://github.com/surrealdb/tikv-client (Apache-2.0, `LICENSE` included).
+
+### Patches applied
+
+All changes are in `src/transaction/transaction.rs`:
+
+1. **The heartbeat loop survives a failed send.** Upstream, the loop
+   propagates the first error out of the heartbeat task, ending TTL
+   renewal for the rest of the transaction's life — the locks of exactly
+   those commits slow enough to need renewal are left to expire. The
+   loop now exits only when the transaction reaches a terminal status.
+   Before the prewrite has written the primary lock, TiKV answers the
+   heartbeat `txn_not_found` for a transaction that does not exist yet;
+   that answer logs at debug (it produced the production noise
+   `While sending heartbeat … txn_not_found` as an error). Other
+   failures log at warn — if the locks genuinely expire the commit
+   itself fails loudly, which is where the failure belongs.
+2. **A `in-prewrite` failpoint** alongside the existing `after-prewrite`
+   one, so tests can hold a transaction in the pre-primary window.
+
+### Verifying tests
+
+`txn_heartbeat_survives_the_pre_prewrite_window` and
+`txn_heartbeat_renews_locks_beyond_max_ttl` in the upstream fork's
+`tests/failpoint_tests.rs` (not vendored — they need a live TiKV
+cluster): a commit held ten seconds before its prewrite and twenty-five
+seconds after it — past MAX_TTL's twenty seconds — commits, while a
+competing write to the same key is refused mid-pause.
+
+### Removing this patch
+
+When an upstream release carries an equivalent fix, drop the
+`[patch.crates-io]` entry in the workspace `Cargo.toml`, delete this
+directory, and re-lock (`cargo update -p surrealdb-tikv-client`).
+Compare upstream's `start_auto_heartbeat` loop first: if a send failure
+still ends the loop, the patch is still needed.
