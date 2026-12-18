@@ -99,6 +99,9 @@ fn into_types_error_inner(error: Error, message: String) -> TypesError {
 			}
 			KvsError::TransactionTooLarge
 			| KvsError::TransactionKeyTooLarge
+			| KvsError::MutationTooLarge {
+				..
+			}
 			| KvsError::TransactionRangeTooLarge(_) => {
 				TypesError::validation(message, ValidationError::InvalidParams)
 			}
