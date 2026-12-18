@@ -116,7 +116,11 @@ async fn rebuild_if_needed_is_a_ready_noop_and_normal_rebuild_recovers_a_crash()
 	assert_eq!(tx.quota_usage(db.namespace_id, db.database_id).begin_rebuild().await.unwrap(), 3);
 	tx.commit().await.unwrap();
 
-	let recovered = query_value(&ds, "REBUILD QUOTA ON DATABASE app", &namespace_owner).await;
+	// The production shape: root with the database selected, so the statement
+	// passes the executor write-fence preflight that a namespace-scoped
+	// session skips.
+	let db_scoped_root = Session::owner().with_ns("tenant").with_db("app");
+	let recovered = query_value(&ds, "REBUILD QUOTA ON DATABASE app", &db_scoped_root).await;
 	let recovered = recovered.to_sql();
 	assert!(recovered.contains("ledger_state: 'rebuilding'"), "{recovered}");
 	assert!(recovered.contains("active_epoch: 4"), "{recovered}");
@@ -194,13 +198,25 @@ async fn a_timed_out_policy_fence_is_taken_over_by_the_next_define() {
 
 	// The next policy change takes the fence over: it finishes the interrupted
 	// rebuild rather than failing the database read-only forever.
+	let db_scoped_root = Session::owner().with_ns("tenant").with_db("app");
 	ds.execute(
 		"ALTER QUOTA ON DATABASE app EXPECT GENERATION 1 		 SET RULE ent_records FOR RECORD MATCH REGEX /^ent_/ LIMIT 7",
-		&namespace_owner,
+		&db_scoped_root,
 		None,
 	)
 	.await
 	.unwrap();
+
+	// A rebuild interrupted again is recoverable by REBUILD itself in drain
+	// mode: the fence may not refuse the statement whose purpose is repairing
+	// it.
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
+	let db = tx.get_db_by_name("tenant", "app", None).await.unwrap().unwrap();
+	tx.quota_usage(db.namespace_id, db.database_id).begin_rebuild().await.unwrap();
+	tx.commit().await.unwrap();
+	let recovered =
+		query_value(&ds, "REBUILD QUOTA ON DATABASE app", &db_scoped_root).await.to_sql();
+	assert!(recovered.contains("ledger_state: 'ready'"), "{recovered}");
 	let read = ds.transaction(TransactionType::Read).await.unwrap();
 	let healed = read.quota_usage(db.namespace_id, db.database_id).meta().await.unwrap();
 	read.cancel().await.unwrap();

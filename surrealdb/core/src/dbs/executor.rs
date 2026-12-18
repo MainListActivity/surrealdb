@@ -2888,6 +2888,42 @@ impl Executor {
 			// `!qm` key in the registration transaction and make every LIVE conflict
 			// with concurrent metered writes to the same database.
 			TopLevelStatement::Ast(TopLevelExpr::Live(_)) => true,
+			// Quota maintenance is what installs, releases, and repairs the
+			// fence: checking the fence before it runs would refuse the only
+			// statements that can return a rebuilding ledger to service. Their
+			// own guards decide what a rebuilding ledger admits.
+			TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Define(inner)))
+				if matches!(
+					inner.as_ref(),
+					crate::expr::statements::define::DefineStatement::Quota(_)
+				) =>
+			{
+				true
+			}
+			TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Alter(inner)))
+				if matches!(
+					inner.as_ref(),
+					crate::expr::statements::alter::AlterStatement::Quota(_)
+				) =>
+			{
+				true
+			}
+			TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Remove(inner)))
+				if matches!(
+					inner.as_ref(),
+					crate::expr::statements::remove::RemoveStatement::Quota(_)
+				) =>
+			{
+				true
+			}
+			TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Rebuild(inner)))
+				if matches!(
+					inner.as_ref(),
+					crate::expr::statements::rebuild::RebuildStatement::Quota(_)
+				) =>
+			{
+				true
+			}
 			TopLevelStatement::Ast(_)
 			| TopLevelStatement::Plan(_)
 			| TopLevelStatement::Surreal(_) => false,
