@@ -99,6 +99,139 @@ async fn txn_optimistic_heartbeat() -> Result<()> {
     Ok(())
 }
 
+/// The pessimistic-lock TTL ceiling (MAX_TTL, 20s) is the longest a lock
+/// lives without renewal. A commit held open past it — here a 25-second
+/// pause between prewrite and commit — survives only because the heartbeat
+/// renews the lock TTL for the whole window; without renewal the locks
+/// expire at twenty seconds and the commit fails when the pause lifts.
+#[tokio::test]
+#[serial]
+async fn txn_heartbeat_renews_locks_beyond_max_ttl() -> Result<()> {
+    init().await?;
+    let scenario = FailScenario::setup();
+    fail::cfg("after-prewrite", "sleep(25000)").unwrap();
+    defer! {{
+        fail::cfg("after-prewrite", "off").unwrap();
+    }}
+
+    let key = "heartbeat-beyond-max-ttl".to_owned();
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+
+    let mut heartbeat_txn = client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .heartbeat_option(HeartbeatOption::FixedTime(Duration::from_secs(1)))
+                .drop_check(CheckLevel::Warn),
+        )
+        .await?;
+    heartbeat_txn.put(key.clone(), "live").await.unwrap();
+
+    // While the committing transaction is paused after its prewrite, a
+    // competing write to the same key must not be able to resolve its lock
+    // and commit: the lock is alive for the whole pause.
+    let competitor_client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+
+    let heartbeat_txn_handle = tokio::task::spawn_blocking(move || {
+        let res = futures::executor::block_on(heartbeat_txn.commit());
+        if let Err(err) = &res {
+            eprintln!("heartbeat commit error: {:?}", err);
+        }
+        assert!(res.is_ok())
+    });
+
+    // Halfway into the pause — already beyond the initial 3-second TTL — the
+    // lock must still be held: the competitor's write is refused.
+    tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
+    let mut competitor = competitor_client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .no_resolve_locks()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::Warn),
+        )
+        .await?;
+    competitor.put(key.clone(), "usurper").await?;
+    assert!(competitor.commit().await.is_err());
+
+    heartbeat_txn_handle.await.unwrap();
+
+    scenario.teardown();
+
+    Ok(())
+}
+
+/// The renewal loop's real trial: a prewrite slow enough that the first
+/// heartbeats land before the primary lock exists. TiKV answers those beats
+/// txn_not_found — the transaction genuinely is not written yet — and a loop
+/// that treats the answer as fatal abandons renewal before the locks it
+/// exists to protect are even written. Here the prewrite is held for ten
+/// seconds before any lock exists, and then the committed prewrite is held
+/// for twenty-five more: renewal has to survive the txn_not_found window
+/// and then carry the locks past their maximum initial TTL, or the commit
+/// fails and a competing write takes the key.
+#[tokio::test]
+#[serial]
+async fn txn_heartbeat_survives_the_pre_prewrite_window() -> Result<()> {
+    init().await?;
+    let scenario = FailScenario::setup();
+    fail::cfg("in-prewrite", "sleep(10000)").unwrap();
+    fail::cfg("after-prewrite", "sleep(25000)").unwrap();
+    defer! {{
+        fail::cfg("in-prewrite", "off").unwrap();
+        fail::cfg("after-prewrite", "off").unwrap();
+    }}
+
+    let key = "heartbeat-pre-prewrite-window".to_owned();
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+
+    let mut heartbeat_txn = client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .heartbeat_option(HeartbeatOption::FixedTime(Duration::from_secs(1)))
+                .drop_check(CheckLevel::Warn),
+        )
+        .await?;
+    heartbeat_txn.put(key.clone(), "live").await.unwrap();
+
+    let competitor_client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+
+    let heartbeat_txn_handle = tokio::task::spawn_blocking(move || {
+        let res = futures::executor::block_on(heartbeat_txn.commit());
+        if let Err(err) = &res {
+            eprintln!("heartbeat commit error: {:?}", err);
+        }
+        assert!(res.is_ok())
+    });
+
+    // Well into the post-prewrite pause — beyond every initial TTL — the
+    // lock must still be held: the competitor's write is refused.
+    tokio::time::sleep(tokio::time::Duration::from_secs(20)).await;
+    let mut competitor = competitor_client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .no_resolve_locks()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::Warn),
+        )
+        .await?;
+    competitor.put(key.clone(), "usurper").await?;
+    assert!(competitor.commit().await.is_err());
+
+    heartbeat_txn_handle.await.unwrap();
+
+    scenario.teardown();
+
+    Ok(())
+}
+
 #[tokio::test]
 #[serial]
 async fn txn_cleanup_locks_batch_size() -> Result<()> {
