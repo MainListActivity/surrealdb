@@ -4258,6 +4258,9 @@ impl Datastore {
 	/// on backends that publish no [`Maintenance`]. Background tasks call this
 	/// on `EngineOptions::mvcc_gc_interval`.
 	pub(crate) async fn run_mvcc_gc(&self, lifetime: Duration) -> Result<()> {
+		if self.write_fence_lapsed() {
+			return Ok(());
+		}
 		match self.maintenance_ops() {
 			Some(ops) => ops.collect_garbage(lifetime).await.map_err(Into::into),
 			None => Ok(()),
@@ -4270,6 +4273,9 @@ impl Datastore {
 	/// on backends that publish no [`Maintenance`]. Background tasks call this
 	/// on `EngineOptions::lock_cleanup_interval`.
 	pub(crate) async fn run_lock_cleanup(&self, lifetime: Duration) -> Result<()> {
+		if self.write_fence_lapsed() {
+			return Ok(());
+		}
 		match self.maintenance_ops() {
 			Some(ops) => ops.cleanup_locks(lifetime).await.map_err(Into::into),
 			None => Ok(()),
@@ -4280,6 +4286,19 @@ impl Datastore {
 	/// available. `None` indicates the backend does not track this.
 	pub fn in_flight_transaction_count(&self) -> Option<usize> {
 		self.maintenance_ops().and_then(|ops| ops.in_flight_transactions())
+	}
+
+	/// Whether a maintenance pass that scans the store should sit this round out:
+	/// the write fence lapses only when no heartbeat has committed within its
+	/// window, and heartbeats fail exactly while the store is unreachable or
+	/// recovering. A scan begun then fails the same way after retrying through
+	/// the outage — or worse, lands on the store in the first moments it serves
+	/// again, when the heartbeat that re-arms this node's writes has to get
+	/// through. Both passes resume on their next tick once a heartbeat commits,
+	/// and stale locks are resolved lazily by the readers that meet them in the
+	/// meantime, so skipping costs nothing while the store is down.
+	fn write_fence_lapsed(&self) -> bool {
+		self.transaction_factory.write_fence().lapsed()
 	}
 
 	/// The backend's maintenance capability, or `None` when it publishes none.
