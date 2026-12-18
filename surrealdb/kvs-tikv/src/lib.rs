@@ -77,6 +77,19 @@ fn unsupported_router_watermark() -> Error {
 ///
 /// Only used at the commit call site: the same status arriving from a read
 /// carries no such ambiguity, because a failed read applies nothing.
+/// Refuse a mutation whose key plus value exceeds the configured
+/// single-mutation limit before it is buffered: the raft entry carrying it
+/// can never commit, so the write that is too large fails here with its
+/// size and the limit rather than failing the whole transaction at commit.
+fn check_mutation_size(config: &TikvConfig, key_len: usize, val_len: usize) -> Result<()> {
+	let limit = config.mutation_size_limit;
+	let size = key_len + val_len;
+	if size > limit {
+		return Err(Error::MutationTooLarge { size, limit });
+	}
+	Ok(())
+}
+
 fn commit_error(e: tikv::Error) -> Error {
 	// `UndeterminedError` is the client's own verdict, but it only sets it for
 	// `Grpc`, so the transport variants are listed rather than relied upon.
@@ -1179,6 +1192,9 @@ impl Transactable for Transaction {
 			if !self.writeable() {
 				return Err(Error::TransactionReadonly);
 			}
+			// Refuse the oversized write before any read or buffering: the
+			// mutation it would buffer can never survive the raft entry limit.
+			check_mutation_size(&self.handle.config, key.as_slice().len(), val.len())?;
 			// Take ownership of the key bytes for the client calls below
 			let key = key.to_vec();
 			// Load the inner transaction
@@ -1242,6 +1258,9 @@ impl Transactable for Transaction {
 			if !self.writeable() {
 				return Err(Error::TransactionReadonly);
 			}
+			// Refuse the oversized write before any read or buffering: the
+			// mutation it would buffer can never survive the raft entry limit.
+			check_mutation_size(&self.handle.config, key.as_slice().len(), val.len())?;
 			// Take ownership of the key bytes for the client calls below
 			let key = key.to_vec();
 			// Load the inner transaction
@@ -1272,6 +1291,9 @@ impl Transactable for Transaction {
 			if !self.writeable() {
 				return Err(Error::TransactionReadonly);
 			}
+			// Refuse the oversized write before any read or buffering: the
+			// mutation it would buffer can never survive the raft entry limit.
+			check_mutation_size(&self.handle.config, key.as_slice().len(), val.len())?;
 			// Take ownership of the key bytes for the client calls below
 			let key = key.to_vec();
 			// Load the inner transaction
@@ -1353,6 +1375,11 @@ impl Transactable for Transaction {
 			}
 			if entries.is_empty() {
 				return Ok(());
+			}
+			// Refuse any oversized write before buffering: the mutation it
+			// would buffer can never survive the raft entry limit.
+			for (key, val) in &entries {
+				check_mutation_size(&self.handle.config, key.as_slice().len(), val.len())?;
 			}
 			// Take ownership of the key bytes for the client calls below
 			let entries: Vec<(Vec<u8>, Val)> =

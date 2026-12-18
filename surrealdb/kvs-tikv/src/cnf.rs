@@ -70,6 +70,13 @@ pub struct TikvConfig {
 	/// gRPC payload-too-large or runaway commit.
 	pub delr_max_keys: u32,
 
+	/// Single-mutation size limit in bytes, checked before a write is
+	/// buffered. Mirrors the cluster's raft-entry-max-size (TiKV default
+	/// 8 MiB): a mutation beyond it can never commit, so the write is
+	/// refused up front with the size and the limit rather than failing
+	/// the whole transaction at commit with TiKV's opaque rejection.
+	pub mutation_size_limit: usize,
+
 	/// PEM-encoded root CA the client trusts when verifying the TiKV/PD
 	/// server certificate.
 	///
@@ -144,6 +151,7 @@ impl Default for TikvConfig {
 			grpc_max_decoding_message_size: 4 * 1024 * 1024,
 			grpc_max_encoding_message_size: 4 * 1024 * 1024,
 			delr_max_keys: 1_000_000,
+			mutation_size_limit: 8 * 1024 * 1024,
 			tls_ca_path: None,
 			tls_cert_path: None,
 			tls_key_path: None,
@@ -173,6 +181,7 @@ impl Config for TikvConfig {
 				&mut self.grpc_max_encoding_message_size,
 			)
 			.parse_key("tikv_delr_max_keys", &mut self.delr_max_keys)
+			.parse_key("tikv_mutation_size_limit", &mut self.mutation_size_limit)
 			.parse_key_option("tikv_tls_ca_path", &mut self.tls_ca_path)
 			.parse_key_option("tikv_tls_cert_path", &mut self.tls_cert_path)
 			.parse_key_option("tikv_tls_key_path", &mut self.tls_key_path)
