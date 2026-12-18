@@ -2070,7 +2070,8 @@ mod tests {
 	use tonic::{Code, Status};
 
 	use super::{
-		TikvConfig, classify_batch, commit_error, kvs_error, safepoint_from, validate_tls_paths,
+		TikvConfig, check_mutation_size, classify_batch, commit_error, kvs_error, safepoint_from,
+		validate_tls_paths,
 	};
 
 	#[test]
@@ -2293,6 +2294,31 @@ mod tests {
 	}
 
 	#[test]
+	fn mutation_size_limit_refuses_only_oversized_writes() {
+		let config = TikvConfig {
+			mutation_size_limit: 8 * 1024 * 1024,
+			..TikvConfig::default()
+		};
+		// A write within the limit is accepted, key and value counted together.
+		assert!(check_mutation_size(&config, 1024, 8 * 1024 * 1024 - 1024).is_ok());
+		// One byte past the limit is refused, and the refusal carries both the
+		// mutation's size and the limit it was measured against.
+		let err = check_mutation_size(&config, 1024, 8 * 1024 * 1024 - 1023).unwrap_err();
+		match err {
+			Error::MutationTooLarge { size, limit } => {
+				assert_eq!(size, 8 * 1024 * 1024 + 1);
+				assert_eq!(limit, 8 * 1024 * 1024);
+				assert!(err_message_contains_size_and_limit(size, limit));
+			}
+			other => panic!("expected MutationTooLarge, got {other:?}"),
+		}
+	}
+
+	fn err_message_contains_size_and_limit(size: usize, limit: usize) -> bool {
+		let message = Error::MutationTooLarge { size, limit }.to_string();
+		message.contains(&size.to_string()) && message.contains(&limit.to_string())
+	}
+
 	fn release_in_flight_counter_decrements() {
 		// `release_in_flight` lives on `Transaction` but its work is the
 		// `checked_sub` on the shared `Arc<AtomicUsize>`. Exercising the
