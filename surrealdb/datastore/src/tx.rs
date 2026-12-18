@@ -7202,9 +7202,11 @@ impl Transaction {
 		if val.is_none()
 			&& let Ok(user_key) = DbUserKey::decode_key(key)
 		{
-			Box::pin(
-				self.revoke_db_user_credential(user_key.ns, user_key.db, user_key.user.as_ref()),
-			)
+			Box::pin(self.revoke_db_user_credential(
+				user_key.ns,
+				user_key.db,
+				user_key.user.as_ref(),
+			))
 			.await?;
 		}
 		if !self.quota_catalog_migration.load(Ordering::Relaxed)

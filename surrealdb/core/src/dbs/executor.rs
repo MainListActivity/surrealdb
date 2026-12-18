@@ -1610,10 +1610,10 @@ pub(crate) fn lower_statement(expr: Expr) -> Result<LogicalOp, Error> {
 /// Whether a statement is quota maintenance: the operand-carrying statements
 /// that install, alter, drop, or rebuild a database quota ledger.
 fn quota_maintenance_statement(stmt: &TopLevelStatement) -> bool {
-	use crate::expr::statements::{
-		alter::AlterStatement, define::DefineStatement, rebuild::RebuildStatement,
-		remove::RemoveStatement,
-	};
+	use crate::expr::statements::alter::AlterStatement;
+	use crate::expr::statements::define::DefineStatement;
+	use crate::expr::statements::rebuild::RebuildStatement;
+	use crate::expr::statements::remove::RemoveStatement;
 	match stmt {
 		TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Define(inner))) => {
 			matches!(inner.as_ref(), DefineStatement::Quota(_))
