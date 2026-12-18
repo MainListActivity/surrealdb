@@ -1607,6 +1607,30 @@ pub(crate) fn lower_statement(expr: Expr) -> Result<LogicalOp, Error> {
 	})
 }
 
+/// Whether a statement is quota maintenance: the operand-carrying statements
+/// that install, alter, drop, or rebuild a database quota ledger.
+fn quota_maintenance_statement(stmt: &TopLevelStatement) -> bool {
+	use crate::expr::statements::{
+		alter::AlterStatement, define::DefineStatement, rebuild::RebuildStatement,
+		remove::RemoveStatement,
+	};
+	match stmt {
+		TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Define(inner))) => {
+			matches!(inner.as_ref(), DefineStatement::Quota(_))
+		}
+		TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Alter(inner))) => {
+			matches!(inner.as_ref(), AlterStatement::Quota(_))
+		}
+		TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Remove(inner))) => {
+			matches!(inner.as_ref(), RemoveStatement::Quota(_))
+		}
+		TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Rebuild(inner))) => {
+			matches!(inner.as_ref(), RebuildStatement::Quota(_))
+		}
+		_ => false,
+	}
+}
+
 impl Executor {
 	/// Install a per-statement notification broker when `writable` is true and the session has
 	/// notifications enabled. Read-only bare statements skip installation — they cannot emit
@@ -2888,46 +2912,34 @@ impl Executor {
 			// `!qm` key in the registration transaction and make every LIVE conflict
 			// with concurrent metered writes to the same database.
 			TopLevelStatement::Ast(TopLevelExpr::Live(_)) => true,
-			// Quota maintenance is what installs, releases, and repairs the
-			// fence: checking the fence before it runs would refuse the only
-			// statements that can return a rebuilding ledger to service. Their
-			// own guards decide what a rebuilding ledger admits.
-			TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Define(inner)))
-				if matches!(
-					inner.as_ref(),
-					crate::expr::statements::define::DefineStatement::Quota(_)
-				) =>
-			{
-				true
-			}
-			TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Alter(inner)))
-				if matches!(
-					inner.as_ref(),
-					crate::expr::statements::alter::AlterStatement::Quota(_)
-				) =>
-			{
-				true
-			}
-			TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Remove(inner)))
-				if matches!(
-					inner.as_ref(),
-					crate::expr::statements::remove::RemoveStatement::Quota(_)
-				) =>
-			{
-				true
-			}
-			TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Rebuild(inner)))
-				if matches!(
-					inner.as_ref(),
-					crate::expr::statements::rebuild::RebuildStatement::Quota(_)
-				) =>
-			{
-				true
-			}
 			TopLevelStatement::Ast(_)
 			| TopLevelStatement::Plan(_)
 			| TopLevelStatement::Surreal(_) => false,
 		};
+		// Quota maintenance is what installs, releases, and repairs the fence:
+		// checking the fence before it runs would refuse the only statements
+		// that can return a rebuilding ledger to service. The bypass extends no
+		// further than the statement's own permission requirement — it is the
+		// same check the statement body runs, so a session the statement would
+		// reject anyway gains nothing from the bypass.
+		let bypass_quota_fence = bypass_quota_fence
+			|| (quota_maintenance_statement(&stmt)
+				&& self
+					.ctx
+					.is_allowed(
+						&self.opt,
+						crate::iam::Action::Edit,
+						crate::iam::ResourceKind::Quota,
+						crate::expr::Base::Ns,
+					)
+					.is_ok());
+		// The preflight keys off the session-selected database because every
+		// data write resolves inside it: a session without one cannot reach a
+		// mutation at all, so checking nothing loses nothing. Statements that
+		// carry their own database operand — quota maintenance — are exempted
+		// above and enforce the fence on their operand themselves. Tests must
+		// therefore use a database-selected session to exercise this fence; a
+		// namespace-scoped session silently skips it.
 		if !stmt.read_only()
 			&& !bypass_quota_fence
 			&& let (Some(ns), Some(db)) = (self.opt.ns.as_deref(), self.opt.db.as_deref())
