@@ -85,7 +85,10 @@ fn check_mutation_size(config: &TikvConfig, key_len: usize, val_len: usize) -> R
 	let limit = config.mutation_size_limit;
 	let size = key_len + val_len;
 	if size > limit {
-		return Err(Error::MutationTooLarge { size, limit });
+		return Err(Error::MutationTooLarge {
+			size,
+			limit,
+		});
 	}
 	Ok(())
 }
@@ -2305,7 +2308,10 @@ mod tests {
 		// mutation's size and the limit it was measured against.
 		let err = check_mutation_size(&config, 1024, 8 * 1024 * 1024 - 1023).unwrap_err();
 		match err {
-			Error::MutationTooLarge { size, limit } => {
+			Error::MutationTooLarge {
+				size,
+				limit,
+			} => {
 				assert_eq!(size, 8 * 1024 * 1024 + 1);
 				assert_eq!(limit, 8 * 1024 * 1024);
 				assert!(err_message_contains_size_and_limit(size, limit));
@@ -2315,7 +2321,11 @@ mod tests {
 	}
 
 	fn err_message_contains_size_and_limit(size: usize, limit: usize) -> bool {
-		let message = Error::MutationTooLarge { size, limit }.to_string();
+		let message = Error::MutationTooLarge {
+			size,
+			limit,
+		}
+		.to_string();
 		message.contains(&size.to_string()) && message.contains(&limit.to_string())
 	}
 
