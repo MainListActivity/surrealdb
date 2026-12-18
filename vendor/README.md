@@ -13,7 +13,8 @@ https://github.com/surrealdb/tikv-client (Apache-2.0, `LICENSE` included).
 
 ### Patches applied
 
-All changes are in `src/transaction/transaction.rs`:
+The changes are in `src/transaction/transaction.rs` and
+`tests/failpoint_tests.rs`:
 
 1. **The heartbeat loop survives a failed send.** Upstream, the loop
    propagates the first error out of the heartbeat task, ending TTL
@@ -28,13 +29,15 @@ All changes are in `src/transaction/transaction.rs`:
    itself fails loudly, which is where the failure belongs.
 2. **A `in-prewrite` failpoint** alongside the existing `after-prewrite`
    one, so tests can hold a transaction in the pre-primary window.
+3. **Two heartbeat tests** in `tests/failpoint_tests.rs`, the renewal
+   evidence below.
 
 ### Verifying tests
 
 `txn_heartbeat_survives_the_pre_prewrite_window` and
-`txn_heartbeat_renews_locks_beyond_max_ttl` in the upstream fork's
-`tests/failpoint_tests.rs` (not vendored — they need a live TiKV
-cluster): a commit held ten seconds before its prewrite and twenty-five
+`txn_heartbeat_renews_locks_beyond_max_ttl` in the vendored
+`tests/failpoint_tests.rs` (they need a live TiKV cluster, so they are
+not part of the workspace test run): a commit held ten seconds before its prewrite and twenty-five
 seconds after it — past MAX_TTL's twenty seconds — commits, while a
 competing write to the same key is refused mid-pause.
 
