@@ -3913,6 +3913,10 @@ impl Executor {
 		let quota_maintenance = matches!(transaction_type, TransactionType::Read)
 			&& kvs.transaction_factory().quota_write_fence_drain()
 			&& stmt.quota_maintenance_has_inert_operand();
+		// The wall-clock exemption is wider than the standalone scope: a quota
+		// rebuild scans rows in any mode, not only under a write drain.
+		let quota_budget_exempt = matches!(transaction_type, TransactionType::Read)
+			&& stmt.quota_maintenance_has_inert_operand();
 		// The run is boxed so that this future, which also awaits the commit and the
 		// cancel, does not hold it inline.
 		let execute = async {
@@ -3924,6 +3928,16 @@ impl Executor {
 			}
 		};
 		let exec_result = match *budget {
+			// Quota maintenance is exempt from the wall-clock statement budget:
+			// its sequence of internal transactions — fence, drain, scan,
+			// activate — sizes with the writers it waits out and the rows it
+			// scans, which no fixed bound can anticipate, and a deadline firing
+			// mid-sequence strands the ledger behind its own committed fence
+			// with the in-memory recovery steps dropped. These statements are
+			// administrative, rare, and still answer the session's
+			// cancellation; the index-build precedent already outlasts the
+			// budget for the same reason.
+			Some(_) if quota_budget_exempt => execute.await,
 			Some(left) => {
 				let executing = Instant::now();
 				let res = common::time::timeout(left, execute).await;
