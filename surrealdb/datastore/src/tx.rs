@@ -10215,11 +10215,19 @@ impl Transaction {
 		// commits, and none ever reads if it rolls back. A table no catalog
 		// write has stamped has no version to validate an entry against, and
 		// is read through the transaction every time.
-		if version.is_none()
-			&& self.epoch_catalog().is_none()
-			&& let Some(ds_cache) = self.triggers.ds_cache()
-			&& let Some(catalog_version) = self.catalog_version(ns, db, tb).await?
+		if version.is_none() && self.epoch_catalog().is_none() && self.triggers.ds_cache().is_some()
 		{
+			// The version read is the storage layer's own, made to serve the
+			// layouts read it gates: declared unsealed as the layouts load
+			// itself is ([`Self::layout_tb`]), so work sealed off the catalog
+			// may be served through it.
+			let catalog_version =
+				crate::catalog_reads::sealed(false, self.catalog_version(ns, db, tb)).await?;
+			let Some(catalog_version) = catalog_version else {
+				let layouts = self.reload_table_layouts(ns, db, tb, version).await?;
+				return Ok(layouts);
+			};
+			let ds_cache = self.triggers.ds_cache().expect("checked above");
 			let lookup = crate::cache::ds::Lookup::Layouts(ns, db, tb.as_str(), catalog_version);
 			if let Some(entry) = ds_cache.get(&lookup) {
 				let layouts = entry.try_into_layouts()?;

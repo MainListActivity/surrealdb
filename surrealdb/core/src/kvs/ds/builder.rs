@@ -733,6 +733,8 @@ impl Builder {
 		// One registry per datastore, shared by the executor and by the index
 		// builder, so a build resolves the same names a query does.
 		let function_registry = Arc::new((self.functions)());
+		let ds_cache = Arc::new(DatastoreCache::new(config.datastore.datastore_cache_size));
+		triggers.set_ds_cache(std::sync::Arc::clone(&ds_cache));
 		let capabilities = self.capabilities;
 		let dynamic_configuration = DynamicConfiguration::default();
 		dynamic_configuration.set_query_timeout(self.query_timeout);
@@ -822,7 +824,7 @@ impl Builder {
 			removal_holds_seen: Default::default(),
 			#[cfg(storage)]
 			temporary_directory: self.temporary_directory,
-			cache: Arc::new(DatastoreCache::new(config.datastore.datastore_cache_size)),
+			cache: ds_cache,
 			index_walk_cache: Arc::new(DatastoreCache::new(super::INDEX_WALK_CACHE_SIZE)),
 			#[cfg(all(feature = "graphql", not(target_family = "wasm")))]
 			graphql_schema_cache: crate::graphql::cache::GraphQLSchemaCache::default(),
