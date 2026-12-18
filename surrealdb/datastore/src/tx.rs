@@ -7841,19 +7841,79 @@ impl Transaction {
 				crate::catalog_reads::sealed(false, self.catalog_version(ns, db, tb)).await?;
 			if let Some(catalog_version) = catalog_version {
 				let ds_cache = self.triggers.ds_cache().expect("checked above");
-				let lookup = crate::cache::ds::Lookup::Fields(ns, db, tb.as_str(), catalog_version);
+				let lookup = crate::cache::ds::Lookup::Fds(ns, db, tb.as_str(), catalog_version);
 				if let Some(entry) = ds_cache.get(&lookup) {
-					let val = entry.try_into_fields()?;
+					let val = entry.try_into_fds()?;
 					self.cache.insert(qey, cache::tx::Entry::Fds(Arc::clone(&val)));
 					return Ok(val);
 				}
 				let val = self.load_tb_fields(ns, db, tb).await?;
-				ds_cache.insert(lookup, crate::cache::ds::Entry::Fields(Arc::clone(&val)));
+				ds_cache.insert(lookup, crate::cache::ds::Entry::Fds(Arc::clone(&val)));
 				return Ok(val);
 			}
 		}
 		let val = self.load_tb_fields(ns, db, tb).await?;
 		return Ok(val);
+	}
+
+	/// The table's events read from storage, as `version` or the transaction
+	/// sees them: the miss every caching layer shares.
+	async fn load_tb_events(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+		version: Option<u64>,
+	) -> Result<Arc<[catalog::EventDefinition]>> {
+		let qey = cache::tx::Lookup::Evs(ns, db, tb.as_str());
+		let range = EventPrefix {
+			ns,
+			db,
+			tb: Cow::Borrowed(tb),
+		}
+		.range()?;
+		let val = self.tr.getr(range.into_key_range(), version).await?;
+		self.metrics.record_scan(val.values.len() as u64, val.key_bytes, val.value_bytes);
+		let stored: Arc<[catalog::StoredEventDefinition]> =
+			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
+		let val = catalog::from_stored_all(&stored)?;
+		if version.is_none() {
+			let entry = cache::tx::Entry::Evs(Arc::clone(&val));
+			self.cache.insert(qey, entry);
+			self.keep_for_epoch(
+				|epoch| crate::cache::epoch::Lookup::Events(epoch, ns, db, tb),
+				&Arc::new(Arc::clone(&val)),
+			);
+		}
+		Ok(val)
+	}
+
+	/// The table's index definitions read from storage: the miss every
+	/// caching layer shares.
+	async fn load_tb_indexes(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+		version: Option<u64>,
+	) -> Result<Arc<[catalog::IndexDefinition]>> {
+		let qey = cache::tx::Lookup::Ixs(ns, db, tb.as_str());
+		let range = IndexDefPrefix {
+			ns,
+			db,
+			tb: Cow::Borrowed(tb),
+		}
+		.range()?;
+		let val = self.tr.getr(range.into_key_range(), version).await?;
+		self.metrics.record_scan(val.values.len() as u64, val.key_bytes, val.value_bytes);
+		let stored: Arc<[catalog::StoredIndexDefinition]> =
+			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
+		let val = catalog::from_stored_all(&stored)?;
+		if version.is_none() {
+			let entry = cache::tx::Entry::Ixs(Arc::clone(&val));
+			self.cache.insert(qey, entry);
+		}
+		Ok(val)
 	}
 
 	async fn load_tb_fields(
@@ -15037,6 +15097,45 @@ impl TableProvider for Transaction {
 				return Ok(None);
 			};
 
+			if use_cache && self.epoch_catalog().is_none() && self.triggers.ds_cache().is_some() {
+				// The multi-writer reading names no epoch: the definition the
+				// name resolves to is a function of the table's catalog
+				// version, validated by the one read the layouts, fields,
+				// events and indexes already pay.
+				let catalog_version = crate::catalog_reads::sealed(
+					false,
+					self.catalog_version(db.namespace_id, db.database_id, tb),
+				)
+				.await?;
+				if let Some(catalog_version) = catalog_version {
+					let ds_cache = self.triggers.ds_cache().expect("checked above");
+					let lookup = crate::cache::ds::Lookup::Tb(
+						db.namespace_id,
+						db.database_id,
+						tb.as_str(),
+						catalog_version,
+					);
+					if let Some(entry) = ds_cache.get(&lookup) {
+						let val = entry.try_into_tb()?;
+						self.catalog_reads
+							.note(crate::catalog_reads::CatalogRead::Database(ns, db_name));
+						self.cache.insert(qey, cache::tx::Entry::Any(Arc::clone(&val) as _));
+						return Ok(Some(val));
+					}
+					let key = TableKey {
+						ns: db.namespace_id,
+						db: db.database_id,
+						tb: Cow::Borrowed(tb),
+					};
+					let Some(stored) = self.get_key(&key, version).await? else {
+						return Ok(None);
+					};
+					let val = Arc::new(TableDefinition::from_stored(&stored)?);
+					self.cache.insert(qey, cache::tx::Entry::Any(Arc::clone(&val) as _));
+					ds_cache.insert(lookup, crate::cache::ds::Entry::Tb(Arc::clone(&val)));
+					return Ok(Some(val));
+				}
+			}
 			let key = TableKey {
 				ns: db.namespace_id,
 				db: db.database_id,
@@ -15168,25 +15267,32 @@ impl TableProvider for Transaction {
 					self.cache.insert(qey, cache::tx::Entry::Evs(Arc::clone(&val)));
 					return Ok(val);
 				}
-				let range = EventPrefix {
-					ns,
-					db,
-					tb: Cow::Borrowed(tb),
+				if version.is_none()
+					&& self.epoch_catalog().is_none()
+					&& self.triggers.ds_cache().is_some()
+				{
+					// The multi-writer reading names no epoch: validated by the
+					// one version read the layouts and fields already pay, the
+					// events another transaction read under it are the answer
+					// here.
+					let catalog_version =
+						crate::catalog_reads::sealed(false, self.catalog_version(ns, db, tb))
+							.await?;
+					if let Some(catalog_version) = catalog_version {
+						let ds_cache = self.triggers.ds_cache().expect("checked above");
+						let lookup =
+							crate::cache::ds::Lookup::Evs(ns, db, tb.as_str(), catalog_version);
+						if let Some(entry) = ds_cache.get(&lookup) {
+							let val = entry.try_into_evs()?;
+							self.cache.insert(qey, cache::tx::Entry::Evs(Arc::clone(&val)));
+							return Ok(val);
+						}
+						let val = self.load_tb_events(ns, db, tb, version).await?;
+						ds_cache.insert(lookup, crate::cache::ds::Entry::Evs(Arc::clone(&val)));
+						return Ok(val);
+					}
 				}
-				.range()?;
-				let val = self.tr.getr(range.into_key_range(), version).await?;
-				self.metrics.record_scan(val.values.len() as u64, val.key_bytes, val.value_bytes);
-				let stored: Arc<[catalog::StoredEventDefinition]> =
-					util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
-				let val = catalog::from_stored_all(&stored)?;
-				if version.is_none() {
-					let entry = cache::tx::Entry::Evs(Arc::clone(&val));
-					self.cache.insert(qey, entry);
-					self.keep_for_epoch(
-						|epoch| crate::cache::epoch::Lookup::Events(epoch, ns, db, tb),
-						&Arc::new(Arc::clone(&val)),
-					);
-				}
+				let val = self.load_tb_events(ns, db, tb, version).await?;
 				Ok(val)
 			}
 			.instrument(trace_span!(target: "surrealdb::core::kvs::tx", "all_tb_events")),
@@ -15249,21 +15355,31 @@ impl TableProvider for Transaction {
 				{
 					return val.try_into_ixs();
 				}
-				let range = IndexDefPrefix {
-					ns,
-					db,
-					tb: Cow::Borrowed(tb),
+				if version.is_none()
+					&& self.epoch_catalog().is_none()
+					&& self.triggers.ds_cache().is_some()
+				{
+					// The multi-writer reading names no epoch: the indexes are
+					// a function of the same catalog version the layouts,
+					// fields and events validate against.
+					let catalog_version =
+						crate::catalog_reads::sealed(false, self.catalog_version(ns, db, tb))
+							.await?;
+					if let Some(catalog_version) = catalog_version {
+						let ds_cache = self.triggers.ds_cache().expect("checked above");
+						let lookup =
+							crate::cache::ds::Lookup::Ixs(ns, db, tb.as_str(), catalog_version);
+						if let Some(entry) = ds_cache.get(&lookup) {
+							let val = entry.try_into_ixs()?;
+							self.cache.insert(qey, cache::tx::Entry::Ixs(Arc::clone(&val)));
+							return Ok(val);
+						}
+						let val = self.load_tb_indexes(ns, db, tb, version).await?;
+						ds_cache.insert(lookup, crate::cache::ds::Entry::Ixs(Arc::clone(&val)));
+						return Ok(val);
+					}
 				}
-				.range()?;
-				let val = self.tr.getr(range.into_key_range(), version).await?;
-				self.metrics.record_scan(val.values.len() as u64, val.key_bytes, val.value_bytes);
-				let stored: Arc<[catalog::StoredIndexDefinition]> =
-					util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
-				let val = catalog::from_stored_all(&stored)?;
-				if version.is_none() {
-					let entry = cache::tx::Entry::Ixs(Arc::clone(&val));
-					self.cache.insert(qey, entry);
-				}
+				let val = self.load_tb_indexes(ns, db, tb, version).await?;
 				Ok(val)
 			}
 			.instrument(trace_span!(target: "surrealdb::core::kvs::tx", "all_tb_indexes")),
