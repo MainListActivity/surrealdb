@@ -608,8 +608,13 @@ async fn delete_filtered_live_notification() -> Result<()> {
 	let val = Value::Array(Array::new());
 	assert_eq!(tmp, val);
 
-	// Validate notification
-	let notification = notifications.recv().await.unwrap();
+	// Validate notification. The inline engine stamps every notification with
+	// the stable event id the recheck and the peer relay deduplicate on; it is
+	// a random uuid here, so the comparison zeroes it after pinning its
+	// presence.
+	let mut notification = notifications.recv().await.unwrap();
+	assert!(notification.event_id.is_some(), "the inline engine stamps the event id");
+	notification.event_id = None;
 	assert_eq!(
 		notification,
 		Notification::new(
