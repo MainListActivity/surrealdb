@@ -7853,7 +7853,7 @@ impl Transaction {
 			}
 		}
 		let val = self.load_tb_fields(ns, db, tb).await?;
-		return Ok(val);
+		Ok(val)
 	}
 
 	/// The table's events read from storage, as `version` or the transaction
