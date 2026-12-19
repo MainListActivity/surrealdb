@@ -136,6 +136,21 @@ impl Transaction {
 		db: crate::catalog::DatabaseId,
 		user: &str,
 	) -> Result<()> {
+		// The name resolution reads the catalog at write time — a runtime load
+		// the storage layer makes, not a compilation input, so it is declared
+		// unsealed the way `layout_tb`'s reads are. A program running sealed
+		// (the speculative pass of a removal statement) reaches this hook the
+		// same as the real pass; both write into their own transaction and only
+		// the real one commits.
+		crate::catalog_reads::sealed(false, self.revoke_db_user_credential_body(ns, db, user)).await
+	}
+
+	async fn revoke_db_user_credential_body(
+		&self,
+		ns: crate::catalog::NamespaceId,
+		db: crate::catalog::DatabaseId,
+		user: &str,
+	) -> Result<()> {
 		let Some(ns_def) = crate::catalog::providers::NamespaceProvider::all_ns(self, None)
 			.await?
 			.iter()
