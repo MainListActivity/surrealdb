@@ -1614,21 +1614,22 @@ fn quota_maintenance_statement(stmt: &TopLevelStatement) -> bool {
 	use crate::expr::statements::define::DefineStatement;
 	use crate::expr::statements::rebuild::RebuildStatement;
 	use crate::expr::statements::remove::RemoveStatement;
-	match stmt {
-		TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Define(inner))) => {
-			matches!(inner.as_ref(), DefineStatement::Quota(_))
-		}
-		TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Alter(inner))) => {
-			matches!(inner.as_ref(), AlterStatement::Quota(_))
-		}
-		TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Remove(inner))) => {
-			matches!(inner.as_ref(), RemoveStatement::Quota(_))
-		}
-		TopLevelStatement::Ast(TopLevelExpr::Expr(Expr::Rebuild(inner))) => {
-			matches!(inner.as_ref(), RebuildStatement::Quota(_))
-		}
-		_ => false,
+	let TopLevelStatement::Ast(TopLevelExpr::Expr(expr)) = stmt else {
+		return false;
+	};
+	if let Expr::Define(inner) = expr {
+		return matches!(inner.as_ref(), DefineStatement::Quota(_));
 	}
+	if let Expr::Alter(inner) = expr {
+		return matches!(inner.as_ref(), AlterStatement::Quota(_));
+	}
+	if let Expr::Remove(inner) = expr {
+		return matches!(inner.as_ref(), RemoveStatement::Quota(_));
+	}
+	if let Expr::Rebuild(inner) = expr {
+		return matches!(inner.as_ref(), RebuildStatement::Quota(_));
+	}
+	false
 }
 
 impl Executor {

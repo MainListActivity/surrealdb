@@ -303,12 +303,17 @@ mod tests {
 		// the JWT claims upper-case — `ID`, not `id`. A session built that way
 		// must yield its user principal, or the removal of the user answers
 		// for nothing.
-		let mut session = Session::default();
-		session.ns = Some("test".to_string());
-		session.db = Some("test".to_string());
-		session.tk = Some(PublicValue::Object(surrealdb_types::Object::from(
-			std::collections::BTreeMap::from([("ID", PublicValue::String("victim".to_string()))]),
-		)));
+		let session = Session {
+			ns: Some("test".to_string()),
+			db: Some("test".to_string()),
+			tk: Some(PublicValue::Object(surrealdb_types::Object::from(
+				std::collections::BTreeMap::from([(
+					"ID",
+					PublicValue::String("victim".to_string()),
+				)]),
+			))),
+			..Session::default()
+		};
 		let principals = session_principals(&session);
 		assert!(
 			principals.contains(&user_principal("victim")),
