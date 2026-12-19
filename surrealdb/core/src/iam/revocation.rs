@@ -37,6 +37,11 @@ pub fn subject_principal(access: &str, subject: &str) -> String {
 	format!("s:{access}:{subject}")
 }
 
+/// The canonical principal string of a credential user within its level.
+pub fn user_principal(user: &str) -> String {
+	format!("u:{user}")
+}
+
 /// The principals `session` can be matched by: its record identity where it
 /// has one, and its subject within its access method where the token carries
 /// `sub`. Computed rather than stored, so a session re-authenticated as a
@@ -50,6 +55,15 @@ pub(crate) fn session_principals(session: &Session) -> Vec<String> {
 		&& let Some(sub) = session_token_subject(session)
 	{
 		out.push(subject_principal(access, &sub));
+	}
+	// A credential signin carries no access method: its token's `ID` claim
+	// (the JWT claim names are upper-case) is the user name it authenticated
+	// with, so the removal of that user answers for the session.
+	if session.ac.is_none()
+		&& let Some(PublicValue::Object(claims)) = &session.tk
+		&& let Some(PublicValue::String(id)) = claims.get("ID")
+	{
+		out.push(user_principal(id));
 	}
 	out
 }
@@ -281,6 +295,33 @@ mod tests {
 			"user",
 			PublicValue::RecordId(surrealdb_types::RecordId::new("user", "one")),
 		)
+	}
+
+	#[test]
+	fn credential_session_principal_reads_the_uppercase_id_claim() {
+		// The claims object a credential signin stores on the session spells
+		// the JWT claims upper-case — `ID`, not `id`. A session built that way
+		// must yield its user principal, or the removal of the user answers
+		// for nothing.
+		let session = Session {
+			ns: Some("test".to_string()),
+			db: Some("test".to_string()),
+			tk: Some(PublicValue::Object(surrealdb_types::Object::from(
+				std::collections::BTreeMap::from([(
+					"ID",
+					PublicValue::String("victim".to_string()),
+				)]),
+			))),
+			..Session::default()
+		};
+		let principals = session_principals(&session);
+		assert!(
+			principals.contains(&user_principal("victim")),
+			"credential session must yield u:victim, got {principals:?}"
+		);
+		// A root session carries no `ID`: no user principal.
+		let root = Session::default();
+		assert!(!session_principals(&root).iter().any(|p| p.starts_with("u:")));
 	}
 
 	#[test]

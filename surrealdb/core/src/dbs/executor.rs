@@ -1607,6 +1607,31 @@ pub(crate) fn lower_statement(expr: Expr) -> Result<LogicalOp, Error> {
 	})
 }
 
+/// Whether a statement is quota maintenance: the operand-carrying statements
+/// that install, alter, drop, or rebuild a database quota ledger.
+fn quota_maintenance_statement(stmt: &TopLevelStatement) -> bool {
+	use crate::expr::statements::alter::AlterStatement;
+	use crate::expr::statements::define::DefineStatement;
+	use crate::expr::statements::rebuild::RebuildStatement;
+	use crate::expr::statements::remove::RemoveStatement;
+	let TopLevelStatement::Ast(TopLevelExpr::Expr(expr)) = stmt else {
+		return false;
+	};
+	if let Expr::Define(inner) = expr {
+		return matches!(inner.as_ref(), DefineStatement::Quota(_));
+	}
+	if let Expr::Alter(inner) = expr {
+		return matches!(inner.as_ref(), AlterStatement::Quota(_));
+	}
+	if let Expr::Remove(inner) = expr {
+		return matches!(inner.as_ref(), RemoveStatement::Quota(_));
+	}
+	if let Expr::Rebuild(inner) = expr {
+		return matches!(inner.as_ref(), RebuildStatement::Quota(_));
+	}
+	false
+}
+
 impl Executor {
 	/// Install a per-statement notification broker when `writable` is true and the session has
 	/// notifications enabled. Read-only bare statements skip installation — they cannot emit
@@ -2892,6 +2917,30 @@ impl Executor {
 			| TopLevelStatement::Plan(_)
 			| TopLevelStatement::Surreal(_) => false,
 		};
+		// Quota maintenance is what installs, releases, and repairs the fence:
+		// checking the fence before it runs would refuse the only statements
+		// that can return a rebuilding ledger to service. The bypass extends no
+		// further than the statement's own permission requirement — it is the
+		// same check the statement body runs, so a session the statement would
+		// reject anyway gains nothing from the bypass.
+		let bypass_quota_fence = bypass_quota_fence
+			|| (quota_maintenance_statement(&stmt)
+				&& self
+					.ctx
+					.is_allowed(
+						&self.opt,
+						crate::iam::Action::Edit,
+						crate::iam::ResourceKind::Quota,
+						crate::expr::Base::Ns,
+					)
+					.is_ok());
+		// The preflight keys off the session-selected database because every
+		// data write resolves inside it: a session without one cannot reach a
+		// mutation at all, so checking nothing loses nothing. Statements that
+		// carry their own database operand — quota maintenance — are exempted
+		// above and enforce the fence on their operand themselves. Tests must
+		// therefore use a database-selected session to exercise this fence; a
+		// namespace-scoped session silently skips it.
 		if !stmt.read_only()
 			&& !bypass_quota_fence
 			&& let (Some(ns), Some(db)) = (self.opt.ns.as_deref(), self.opt.db.as_deref())
@@ -3913,6 +3962,10 @@ impl Executor {
 		let quota_maintenance = matches!(transaction_type, TransactionType::Read)
 			&& kvs.transaction_factory().quota_write_fence_drain()
 			&& stmt.quota_maintenance_has_inert_operand();
+		// The wall-clock exemption is wider than the standalone scope: a quota
+		// rebuild scans rows in any mode, not only under a write drain.
+		let quota_budget_exempt = matches!(transaction_type, TransactionType::Read)
+			&& stmt.quota_maintenance_has_inert_operand();
 		// The run is boxed so that this future, which also awaits the commit and the
 		// cancel, does not hold it inline.
 		let execute = async {
@@ -3924,6 +3977,16 @@ impl Executor {
 			}
 		};
 		let exec_result = match *budget {
+			// Quota maintenance is exempt from the wall-clock statement budget:
+			// its sequence of internal transactions — fence, drain, scan,
+			// activate — sizes with the writers it waits out and the rows it
+			// scans, which no fixed bound can anticipate, and a deadline firing
+			// mid-sequence strands the ledger behind its own committed fence
+			// with the in-memory recovery steps dropped. These statements are
+			// administrative, rare, and still answer the session's
+			// cancellation; the index-build precedent already outlasts the
+			// budget for the same reason.
+			Some(_) if quota_budget_exempt => execute.await,
 			Some(left) => {
 				let executing = Instant::now();
 				let res = common::time::timeout(left, execute).await;

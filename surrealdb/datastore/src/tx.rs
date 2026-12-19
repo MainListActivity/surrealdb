@@ -7194,6 +7194,21 @@ impl Transaction {
 		val: Option<&[u8]>,
 		prior: Option<Option<&[u8]>>,
 	) -> Result<Option<Defined>> {
+		// A database user deleted by any path revokes the credential in the
+		// same transaction: the removal and the fact the revocation machinery
+		// enforces share one fate. Namespace- and root-level users are not
+		// covered here — their sessions roam across databases, which the
+		// per-database fact matching cannot represent.
+		if val.is_none()
+			&& let Ok(user_key) = DbUserKey::decode_key(key)
+		{
+			Box::pin(self.revoke_db_user_credential(
+				user_key.ns,
+				user_key.db,
+				user_key.user.as_ref(),
+			))
+			.await?;
+		}
 		if !self.quota_catalog_migration.load(Ordering::Relaxed)
 			&& DatabaseKey::decode_key(key).is_ok()
 		{

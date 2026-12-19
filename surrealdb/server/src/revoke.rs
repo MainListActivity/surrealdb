@@ -453,7 +453,23 @@ pub(crate) async fn watch(ds: Arc<Datastore>, rpc: Arc<RpcState>, canceller: Can
 				// that the node is still proving it can reach the store at
 				// all, and startup is not evidence of a partition.
 				if armed {
-					close_all(&rpc).await;
+					// Distinguish why no heartbeat has committed. A store that
+					// will not take the probe write is unreachable: every user
+					// operation is failing on its own, queries are refused at
+					// the fence once it lapses, and a mass-close would only
+					// charge a reconnection storm against the recovery. A store
+					// that takes the probe while the heartbeat task commits
+					// nothing is the failure this failsafe exists for — the
+					// revocation channel is wedged on a live store — and the
+					// node closes every connection it cannot vouch for.
+					match ds.auth_revocation_probe().await {
+						Ok(()) => {
+							close_all(&rpc).await;
+						}
+						Err(err) => {
+							warn!(error = %err, "auth revocation failsafe probe failed: store unreachable, connections kept");
+						}
+					}
 					// Rearm rather than fire once: connections established
 					// during the outage must not outlive it either.
 					failsafe = tokio::time::Instant::now() + failsafe_after;

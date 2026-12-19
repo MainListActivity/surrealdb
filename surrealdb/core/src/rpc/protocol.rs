@@ -2142,6 +2142,14 @@ pub trait RpcProtocol {
 			return Err(method_not_allowed(Method::Query.to_string()));
 		}
 
+		// The fence gate of `run_query_in` applies here too: a streaming call
+		// reaches the datastore without passing through it.
+		if self.kvs().write_fence_lapsed() {
+			return Err(types_error_from_anyhow(anyhow::anyhow!(
+				"this node's heartbeat has lapsed, so it cannot answer queries until it records one"
+			)));
+		}
+
 		// One acquisition, and everything the execution needs taken from it:
 		// reading twice would let a concurrent `set` or `use` land in between,
 		// so the variables and the session could come from states that never
@@ -3744,6 +3752,19 @@ where
 	if !T::LQ_SUPPORT && session.rt {
 		return Err(bad_lq_config().into());
 	}
+	// A node whose heartbeat has lapsed cannot prove the sessions it serves
+	// are still valid: a revocation committed anywhere in the cluster reaches
+	// it no sooner than its next heartbeat, and principal permissions sit
+	// behind that same channel. While the fence is down no user query runs —
+	// reads included, since a read answered off a stale or partial store view
+	// is exactly what a revoked principal would want — until one heartbeat
+	// commits, which is also what starts the rescan that closes the sessions
+	// the lapse hid. The internal recovery paths do not come through here.
+	if this.kvs().write_fence_lapsed() {
+		return Err(anyhow::anyhow!(
+			"this node's heartbeat has lapsed, so it cannot answer queries until it records one"
+		));
+	}
 	let cancel = CALL_CANCEL.try_with(Clone::clone).ok().or_else(|| this.cancel_handle());
 	let source = match query {
 		QueryForm::Text(text, dialect) => QuerySource::in_dialect(text, dialect),
@@ -3838,6 +3859,14 @@ where
 {
 	if !T::LQ_SUPPORT && session.rt {
 		return Err(bad_lq_config().into());
+	}
+	// The fence gate of `run_query_in` applies here too: this path reaches the
+	// datastore without passing through it, and a lapsed heartbeat means the
+	// node can no longer prove the sessions it serves are still valid.
+	if this.kvs().write_fence_lapsed() {
+		return Err(anyhow::anyhow!(
+			"this node's heartbeat has lapsed, so it cannot answer queries until it records one"
+		));
 	}
 	let source = match query {
 		QueryForm::Text(text, dialect) => QuerySource::in_dialect(text, dialect),

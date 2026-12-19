@@ -116,7 +116,11 @@ async fn rebuild_if_needed_is_a_ready_noop_and_normal_rebuild_recovers_a_crash()
 	assert_eq!(tx.quota_usage(db.namespace_id, db.database_id).begin_rebuild().await.unwrap(), 3);
 	tx.commit().await.unwrap();
 
-	let recovered = query_value(&ds, "REBUILD QUOTA ON DATABASE app", &namespace_owner).await;
+	// The production shape: root with the database selected, so the statement
+	// passes the executor write-fence preflight that a namespace-scoped
+	// session skips.
+	let db_scoped_root = Session::owner().with_ns("tenant").with_db("app");
+	let recovered = query_value(&ds, "REBUILD QUOTA ON DATABASE app", &db_scoped_root).await;
 	let recovered = recovered.to_sql();
 	assert!(recovered.contains("ledger_state: 'rebuilding'"), "{recovered}");
 	assert!(recovered.contains("active_epoch: 4"), "{recovered}");
@@ -157,4 +161,115 @@ async fn live_queries_register_and_kill_while_usage_maintenance_refuses_writes()
 	let live = query_value(&ds, "LIVE SELECT * FROM ent_user", &database_owner).await;
 	assert!(matches!(live, Value::Uuid(_)), "expected a live query id, got {}", live.to_sql());
 	query_value(&ds, &format!("KILL {}", live.to_sql()), &database_owner).await;
+}
+
+#[tokio::test]
+async fn a_timed_out_policy_fence_is_taken_over_by_the_next_define() {
+	let ds = Datastore::builder()
+		.with_config(
+			surrealdb_cnf::ConfigMap::empty().with_key_value("quota_write_fence_drain", "true"),
+		)
+		.build_with_path("memory")
+		.await
+		.unwrap();
+	let root = Session::owner();
+	let namespace_owner = Session::for_level(Level::Namespace("tenant".into()), Role::Owner);
+	ds.execute("DEFINE NAMESPACE tenant", &root, None).await.unwrap();
+	ds.execute("DEFINE DATABASE app", &namespace_owner, None).await.unwrap();
+	ds.execute(
+		"DEFINE QUOTA ON DATABASE app RULE ent_records FOR RECORD MATCH REGEX /^ent_/ LIMIT 5",
+		&namespace_owner,
+		None,
+	)
+	.await
+	.unwrap();
+
+	// What a policy change that timed out after committing its maintenance
+	// fence leaves behind: the ledger rebuilding, every write refused, no
+	// owner coming back to finish or undo it.
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
+	let db = tx.get_db_by_name("tenant", "app", None).await.unwrap().unwrap();
+	tx.quota_usage(db.namespace_id, db.database_id).begin_rebuild().await.unwrap();
+	tx.commit().await.unwrap();
+	let read = ds.transaction(TransactionType::Read).await.unwrap();
+	let stuck = read.quota_usage(db.namespace_id, db.database_id).meta().await.unwrap();
+	read.cancel().await.unwrap();
+	assert_eq!(stuck.state, crate::catalog::QuotaUsageState::Rebuilding);
+
+	// The next policy change takes the fence over: it finishes the interrupted
+	// rebuild rather than failing the database read-only forever.
+	let db_scoped_root = Session::owner().with_ns("tenant").with_db("app");
+	ds.execute(
+		"ALTER QUOTA ON DATABASE app EXPECT GENERATION 1 		 SET RULE ent_records FOR RECORD MATCH REGEX /^ent_/ LIMIT 7",
+		&db_scoped_root,
+		None,
+	)
+	.await
+	.unwrap();
+
+	// A rebuild interrupted again is recoverable by REBUILD itself in drain
+	// mode: the fence may not refuse the statement whose purpose is repairing
+	// it.
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
+	let db = tx.get_db_by_name("tenant", "app", None).await.unwrap().unwrap();
+	tx.quota_usage(db.namespace_id, db.database_id).begin_rebuild().await.unwrap();
+	tx.commit().await.unwrap();
+	let recovered =
+		query_value(&ds, "REBUILD QUOTA ON DATABASE app", &db_scoped_root).await.to_sql();
+	assert!(recovered.contains("ledger_state: 'ready'"), "{recovered}");
+	let read = ds.transaction(TransactionType::Read).await.unwrap();
+	let healed = read.quota_usage(db.namespace_id, db.database_id).meta().await.unwrap();
+	read.cancel().await.unwrap();
+	assert_eq!(healed.state, crate::catalog::QuotaUsageState::Ready, "{healed:?}");
+	assert!(healed.staged_epoch.is_none(), "{healed:?}");
+}
+
+#[tokio::test]
+async fn the_fence_bypass_extends_no_further_than_the_statement_permission() {
+	let ds = Datastore::builder()
+		.with_config(
+			surrealdb_cnf::ConfigMap::empty().with_key_value("quota_write_fence_drain", "true"),
+		)
+		.build_with_path("memory")
+		.await
+		.unwrap();
+	let root = Session::owner();
+	let namespace_owner = Session::for_level(Level::Namespace("tenant".into()), Role::Owner);
+	ds.execute("DEFINE NAMESPACE tenant", &root, None).await.unwrap();
+	ds.execute("DEFINE DATABASE app", &namespace_owner, None).await.unwrap();
+	ds.execute(
+		"DEFINE QUOTA ON DATABASE app RULE ent_records FOR RECORD MATCH REGEX /^ent_/ LIMIT 5",
+		&namespace_owner,
+		None,
+	)
+	.await
+	.unwrap();
+
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
+	let db = tx.get_db_by_name("tenant", "app", None).await.unwrap().unwrap();
+	tx.quota_usage(db.namespace_id, db.database_id).begin_rebuild().await.unwrap();
+	tx.commit().await.unwrap();
+
+	// A database-scoped session without the quota edit permission must still be
+	// refused by the statement's own authorization: the bypass exists so that
+	// maintenance can repair the fence, not so that more sessions can run it.
+	let database_editor =
+		Session::for_level(Level::Database("tenant".into(), "app".into()), Role::Editor);
+	for sql in [
+		"DEFINE QUOTA OVERWRITE ON DATABASE app RULE ent_records FOR RECORD MATCH REGEX /^ent_/ LIMIT 5",
+		"ALTER QUOTA ON DATABASE app EXPECT GENERATION 1 SET RULE ent_records FOR RECORD MATCH REGEX /^ent_/ LIMIT 7",
+		"REMOVE QUOTA ON DATABASE app",
+		"REBUILD QUOTA ON DATABASE app",
+	] {
+		// The statement must be refused — by its own authorization or by the
+		// fence the bypass no longer skips for it — and the ledger must stay
+		// exactly as interrupted: no session without the quota permission may
+		// move it in either direction.
+		let denied = statement_error(&ds, sql, &database_editor).await;
+		assert!(!denied.is_empty(), "{sql}");
+	}
+	let read = ds.transaction(TransactionType::Read).await.unwrap();
+	let stuck = read.quota_usage(db.namespace_id, db.database_id).meta().await.unwrap();
+	read.cancel().await.unwrap();
+	assert_eq!(stuck.state, crate::catalog::QuotaUsageState::Rebuilding);
 }

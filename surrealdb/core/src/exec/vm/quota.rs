@@ -113,6 +113,18 @@ async fn change_policy_standalone(
 		});
 	};
 	let (ns, db) = (db.namespace_id, db.database_id);
+	// A policy change or rebuild that timed out or crashed after committing its
+	// maintenance fence leaves the ledger in Rebuilding with every write
+	// refused — including this change. The fence is taken over rather than
+	// dropped: a rebuild completes the interrupted scan under the fence that
+	// never falls, so no write can slip into the scan window, and the policy
+	// change then runs against a Ready ledger. Rolling the fence back instead
+	// would let writes commit while a live owner's scan is still reading.
+	if catch!(fence, fence.quota_usage(ns, db).meta().await).state == QuotaUsageState::Rebuilding {
+		fence.cancel().await?;
+		rebuild(ctx, database, false).await?;
+		return Box::pin(change_policy_standalone(ctx, database, command)).await;
+	}
 	let token = if fence.shared_locked_reads() {
 		None
 	} else {
