@@ -700,18 +700,26 @@ mod tests {
 		}
 		let facts = match signals.try_recv().expect("node A emits revocation facts") {
 			AuthRevocationSignal::Facts(facts) => facts,
-			other => panic!("expected Facts signal on node A, got {other:?}"),
+			other @ (AuthRevocationSignal::Rescan | AuthRevocationSignal::HeartbeatOk) => {
+				panic!("expected Facts signal on node A, got {other:?}")
+			}
 		};
 		forward_to_peers(&ds_a, &test_key, &facts).await;
 
 		server.abort();
 
 		assert!(victim_ws.cancel.is_cancelled(), "peer victim connection must be cancelled");
-		match victim_rx.try_recv() {
-			Ok(Message::Close(Some(frame))) => {
+		match victim_rx.try_recv().expect("expected a close frame for victim") {
+			Message::Close(Some(frame)) => {
 				assert_eq!(frame.code, close_code::POLICY);
 			}
-			other => panic!("expected a policy close frame for victim, got {other:?}"),
+			other @ (Message::Text(_)
+			| Message::Binary(_)
+			| Message::Ping(_)
+			| Message::Pong(_)
+			| Message::Close(None)) => {
+				panic!("expected a policy close frame for victim, got {other:?}")
+			}
 		}
 		assert!(!bystander_ws.cancel.is_cancelled(), "peer bystander connection must remain open");
 	}

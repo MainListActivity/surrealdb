@@ -685,7 +685,10 @@ mod tests {
 					f.ns == "test" && f.db == "test" && f.principal == user_principal("victim")
 				}));
 			}
-			other => panic!("expected Facts signal on local node, got {other:?}"),
+			other @ (surrealdb_datastore::triggers::AuthRevocationSignal::Rescan
+			| surrealdb_datastore::triggers::AuthRevocationSignal::HeartbeatOk) => {
+				panic!("expected Facts signal on local node, got {other:?}")
+			}
 		}
 		assert!(peer_signals.try_recv().is_err(), "no broadcast crosses processes");
 
