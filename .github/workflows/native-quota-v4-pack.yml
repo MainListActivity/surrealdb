@@ -8,11 +8,19 @@ on:
         required: true
         type: string
         default: "af6bdfc9860ec9a79abbc4e2fda8b71b57f213d8"
+      mode:
+        description: "Execution mode: full (all QA + build + draft release) or verify-revocation (fmt + lang + revocation unit/dual-node tests only)"
+        required: true
+        type: choice
+        default: "full"
+        options:
+          - full
+          - verify-revocation
 
 permissions: {}
 
 concurrency:
-  group: native-quota-v4-pack-${{ inputs.git_sha }}
+  group: native-quota-v4-pack-${{ inputs.git_sha }}-${{ inputs.mode }}
   cancel-in-progress: false
 
 env:
@@ -40,8 +48,12 @@ env:
 jobs:
   qa-fast:
     name: QA fast gates
+    if: inputs.mode == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
     permissions:
       contents: read
     steps:
@@ -142,8 +154,12 @@ jobs:
 
   qa-clippy:
     name: QA clippy
+    if: inputs.mode == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
     permissions:
       contents: read
     steps:
@@ -208,8 +224,12 @@ jobs:
 
   qa-tikv:
     name: QA TiKV contracts (amd64)
+    if: inputs.mode == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
     permissions:
       contents: read
     steps:
@@ -282,10 +302,101 @@ jobs:
           retention-days: 1
           if-no-files-found: warn
 
+  qa-revocation:
+    name: QA revocation & lang-harness checks
+    if: inputs.mode == 'full' || inputs.mode == 'verify-revocation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Validate git_sha
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid git_sha: $GIT_SHA" >&2; exit 1; }
+
+      - name: Free disk space
+        run: |
+          set -e
+          eval "$FREE_DISK_SCRIPT"
+
+      - name: Install native build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang llvm libclang-dev pkg-config perl make patch zlib1g-dev libssl-dev jq
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.git_sha }}
+          persist-credentials: false
+
+      - name: Install pinned nightly rustfmt
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with:
+          toolchain: "nightly-2026-05-11"
+          components: rustfmt
+
+      - name: Install Rust 1.95.0 (keep as default)
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt,clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-make
+        run: cargo install --locked cargo-make
+
+      - name: Run fmt, lang-harness, and revocation unit/dual-node tests
+        run: |
+          set -euo pipefail
+          QA="$RUNNER_TEMP/qa-revocation"
+          mkdir -p "$QA"
+
+          run_check() {
+            local name="$1"; shift
+            echo "=== QA: $name ==="
+            local rc=0
+            "$@" >"$QA/$name.log" 2>&1 || rc=$?
+            echo "$rc" > "$QA/$name.rc"
+            if [ "$rc" != 0 ]; then
+              tail -60 "$QA/$name.log" >&2
+              echo "QA failed: $name (rc=$rc)" >&2
+              exit 1
+            fi
+          }
+
+          run_check fmt cargo make ci-fmt
+          run_check lang-harness-tests cargo test --locked --manifest-path language-tests/Cargo.toml --bin surrealql-test
+          run_check core-revocation-tests cargo test --locked -p surrealdb-core --lib --no-default-features --features kv-mem iam::revocation::tests
+          run_check server-revocation-tests cargo test --locked -p surrealdb-server --lib --features storage-mem revoke::tests
+
+      - name: Upload qa-revocation logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qa-logs-revocation
+          path: ${{ runner.temp }}/qa-revocation/
+          retention-days: 1
+          if-no-files-found: warn
+
   qa-lang:
     name: QA language tests (mem)
+    if: inputs.mode == 'full' || inputs.mode == 'verify-revocation'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
     permissions:
       contents: read
     steps:
@@ -347,16 +458,16 @@ jobs:
           retention-days: 1
           if-no-files-found: warn
 
-  qa-workspace:
-    name: QA workspace tests (shard ${{ matrix.shard }}/4)
+  qa-workspace-build:
+    name: Build workspace test archive
+    if: inputs.mode == 'full'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 120
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
     steps:
       - name: Harden the runner
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -391,42 +502,109 @@ jobs:
           toolchain: "1.95.0"
           targets: wasm32-unknown-unknown,wasm32-wasip2
 
-      - name: Install cargo-nextest
-        run: cargo install --locked cargo-nextest
+      - name: Install cargo-make and cargo-nextest
+        run: |
+          cargo install --locked cargo-make
+          cargo install --locked cargo-nextest
 
-      - name: Run workspace test shard
-        env:
-          SHARD: ${{ matrix.shard }}
+      - name: Build workspace test archive and demo module
         run: |
           set -euo pipefail
-          QA="$RUNNER_TEMP/qa-workspace-${SHARD}"
+          QA="$RUNNER_TEMP/qa-workspace-build"
           mkdir -p "$QA"
           rc=0
-          cargo nextest run \
-            --locked \
-            --no-default-features \
-            --features "allocator,allocation-tracking,storage-mem,storage-surrealkv,scripting,http,jwks,surrealism,gql,surrealdb-embedded/kv-mem,surreal-ext/sign" \
-            --workspace --lib --bins --tests \
-            --exclude demo \
-            --exclude surrealdb-profiling \
-            --exclude surrealdb-wasm \
-            --exclude surrealdb-node \
-            --exclude surrealdb-edge-size-probe \
-            --exclude surrealdb-parser-size-probe \
-            --exclude surrealism-demo \
-            --partition "hash:${SHARD}/4" \
-            --test-threads 4 \
-            -- \
-            --skip api_integration \
-            --skip cli_integration \
-            --skip http_integration \
-            --skip ws_integration \
-            --skip graphql_integration \
-            --skip gql_integration \
-            >"$QA/workspace-tests-shard-${SHARD}.log" 2>&1 || rc=$?
-          echo "$rc" > "$QA/workspace-tests-shard-${SHARD}.rc"
+          cargo make ci-workspace-test-archive >"$QA/workspace-tests-build.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/workspace-tests-build.rc"
           if [ "$rc" != 0 ]; then
-            tail -60 "$QA/workspace-tests-shard-${SHARD}.log" >&2
+            tail -60 "$QA/workspace-tests-build.log" >&2
+            exit 1
+          fi
+          target/debug/surreal-ext build --debug -o target/demo.surli surrealism/demo >>"$QA/workspace-tests-build.log" 2>&1
+
+      - name: Upload workspace test archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: workspace-tests-archive
+          path: |
+            target/workspace-tests.tar.zst
+            target/demo.surli
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Upload workspace build logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qa-logs-workspace-build
+          path: ${{ runner.temp }}/qa-workspace-build/
+          retention-days: 1
+          if-no-files-found: warn
+
+  qa-workspace:
+    name: QA workspace tests (shard ${{ matrix.shard }}/6)
+    needs: [qa-workspace-build]
+    if: inputs.mode == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CI_SHARD: ${{ matrix.shard }}
+      CI_SHARDS: "6"
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Validate git_sha
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid git_sha: $GIT_SHA" >&2; exit 1; }
+
+      - name: Free disk space
+        run: |
+          set -e
+          eval "$FREE_DISK_SCRIPT"
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.git_sha }}
+          persist-credentials: false
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with:
+          toolchain: "1.95.0"
+
+      - name: Install cargo-make and cargo-nextest
+        run: |
+          cargo install --locked cargo-make
+          cargo install --locked cargo-nextest
+
+      - name: Download workspace test archive
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: workspace-tests-archive
+          path: target
+
+      - name: Run workspace test shard
+        run: |
+          set -euo pipefail
+          QA="$RUNNER_TEMP/qa-workspace-${CI_SHARD}"
+          mkdir -p "$QA"
+          rc=0
+          cargo make ci-workspace-test-run >"$QA/workspace-tests-shard-${CI_SHARD}.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/workspace-tests-shard-${CI_SHARD}.rc"
+          if [ "$rc" != 0 ]; then
+            tail -60 "$QA/workspace-tests-shard-${CI_SHARD}.log" >&2
             exit 1
           fi
 
@@ -441,6 +619,7 @@ jobs:
 
   qa-arm64-contracts:
     name: QA native arm64 TiKV contracts
+    if: inputs.mode == 'full'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     permissions:
@@ -559,6 +738,7 @@ jobs:
 
   build-cli:
     name: Build CLI (${{ matrix.platform }})
+    if: inputs.mode == 'full'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     permissions:
@@ -685,11 +865,14 @@ jobs:
 
   package-and-draft:
     name: Package OCI, verify, and create draft Release
+    if: inputs.mode == 'full'
     needs:
       - qa-fast
       - qa-clippy
       - qa-tikv
+      - qa-revocation
       - qa-lang
+      - qa-workspace-build
       - qa-workspace
       - qa-arm64-contracts
       - build-cli
@@ -737,10 +920,23 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
 
-      - name: Download build and QA artifacts
+      - name: Download QA log artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
+          pattern: qa-logs-*
           path: ${{ runner.temp }}/downloaded
+
+      - name: Download CLI artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: cli-*
+          path: ${{ runner.temp }}/downloaded
+
+      - name: Download arm64 contract tests artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: arm64-contract-tests
+          path: ${{ runner.temp }}/downloaded/arm64-contract-tests
 
       - name: Assemble binaries, build multi-arch OCI archive, and validate layout
         env:
@@ -1010,7 +1206,7 @@ jobs:
           # 证据等级如实标注（GitHub Actions route 1A, $GIT_SHA）
 
           - 运行链接：$RUN_URL
-          - 全量 QA（fmt / parser-golden / clippy / cargo-deny / capability / manifest-tests / quiesce / egraph-dual / read-only-sweep / quota-mem / TiKV 契约 / language-tests / workspace-tests 4 分片）在 \`ubuntu-24.04\` 原生运行
+          - 全量 QA（fmt / parser-golden / clippy / cargo-deny / capability / manifest-tests / quiesce / egraph-dual / read-only-sweep / quota-mem / TiKV 契约 / language-tests / workspace-tests 单次归档 + 6 分片）在 \`ubuntu-24.04\` 原生运行
           - arm64 契约测试（\`quiesce_writes\` 与 \`native_quota_backends tikv::quota_\`）在 \`ubuntu-24.04-arm\` 原生真机与一次性 TiKV 集群运行（非 qemu 模拟）
           - 双架构 CLI 均在 RockyLinux 9（\`gcc-toolset-13\`，glibc 2.34）builder 容器中原生编译，特性与生产 v3（\`075ceac3\`）一致：\`$BUILD_FEATURES\`（\`--no-default-features\`）
           - 无 keyless 签名、无 SLSA provenance（本手动 workflow 未申请 OIDC 签发，如实标为 \`absent\`，未伪造）
