@@ -636,9 +636,7 @@ mod tests {
 					      headers: HeaderMap,
 					      body: Bytes| {
 						let expected = key_for_route.clone();
-						async move {
-							receive_with_key(app, rpc, headers, body, Some(&expected)).await
-						}
+						async move { receive_with_key(app, rpc, headers, body, Some(&expected)).await }
 					},
 				),
 			)
@@ -663,9 +661,13 @@ mod tests {
 			.await
 			.expect("victim signs in on node B");
 		let mut bystander_session = Session::default();
-		surrealdb_core::iam::signin::signin(&ds_b, &mut bystander_session, signin_vars("bystander"))
-			.await
-			.expect("bystander signs in on node B");
+		surrealdb_core::iam::signin::signin(
+			&ds_b,
+			&mut bystander_session,
+			signin_vars("bystander"),
+		)
+		.await
+		.expect("bystander signs in on node B");
 		let (victim_ws, mut victim_rx) = connection(&ds_b, &rpc_b, victim_session).await;
 		let (bystander_ws, _bystander_rx) = connection(&ds_b, &rpc_b, bystander_session).await;
 
@@ -691,9 +693,7 @@ mod tests {
 		txn.commit().await.unwrap();
 
 		let mut signals = ds_a.subscribe_auth_revocations();
-		for result in
-			ds_a.execute("REMOVE USER victim ON DATABASE;", &owner, None).await.unwrap()
-		{
+		for result in ds_a.execute("REMOVE USER victim ON DATABASE;", &owner, None).await.unwrap() {
 			result.result.expect("REMOVE USER succeeded on node A");
 		}
 		let facts = match signals.try_recv().expect("node A emits revocation facts") {
@@ -711,9 +711,6 @@ mod tests {
 			}
 			other => panic!("expected a policy close frame for victim, got {other:?}"),
 		}
-		assert!(
-			!bystander_ws.cancel.is_cancelled(),
-			"peer bystander connection must remain open"
-		);
+		assert!(!bystander_ws.cancel.is_cancelled(), "peer bystander connection must remain open");
 	}
 }

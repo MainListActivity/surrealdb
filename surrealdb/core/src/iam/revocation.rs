@@ -576,9 +576,7 @@ mod tests {
 		let recent_id = uuidv7_at_ms(recent_ms);
 
 		let txn = ds.transaction(Write).await.unwrap();
-		for (id, ms, principal) in
-			[(old_id, old_ms, "u:old"), (recent_id, recent_ms, "u:recent")]
-		{
+		for (id, ms, principal) in [(old_id, old_ms, "u:old"), (recent_id, recent_ms, "u:recent")] {
 			let fact = AuthRevocationFact {
 				id,
 				ns: "test".to_string(),
