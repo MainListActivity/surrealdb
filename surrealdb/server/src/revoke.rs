@@ -609,7 +609,9 @@ mod tests {
 			"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		);
 		let owner = Session::owner().with_ns("test").with_db("test");
-		let setup_sql = "DEFINE USER victim ON DATABASE PASSWORD 'secret' ROLES OWNER; DEFINE USER bystander ON DATABASE PASSWORD 'secret' ROLES OWNER;";
+		let setup_sql = "DEFINE NAMESPACE test; DEFINE DATABASE test; \
+			DEFINE USER victim ON DATABASE PASSWORD 'secret' ROLES OWNER; \
+			DEFINE USER bystander ON DATABASE PASSWORD 'secret' ROLES OWNER;";
 
 		// Node B: real loopback HTTP revocation receiver holding live WebSocket sessions.
 		let ds_b = Datastore::new("memory").await.unwrap();
