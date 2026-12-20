@@ -1906,7 +1906,11 @@ mod tests {
 		assert!(!is_auth_revocation_infra_key(&non_v7));
 
 		let owner = Session::owner().with_ns("test").with_db("test");
-		dbs.execute("CREATE leak:1;", &owner, None).await.unwrap();
+		let sql = "DEFINE NAMESPACE test; DEFINE DATABASE test; CREATE leak:1;";
+		let responses = dbs.execute(sql, &owner, None).await.unwrap();
+		for response in responses {
+			response.result.unwrap();
+		}
 		let leaked = check_retained_keys(&dbs).await.unwrap();
 		assert!(!leaked.is_empty(), "uncleaned user data must still be flagged as retained");
 	}
