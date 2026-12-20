@@ -545,4 +545,179 @@ mod tests {
 		elsewhere.db = Some("other".to_string());
 		assert!(!session_matches_revocation(&elsewhere, &fact));
 	}
+
+	fn uuidv7_at_ms(ms: u64) -> uuid::Uuid {
+		let ts = uuid::Timestamp::from_unix(
+			uuid::NoContext,
+			ms / 1000,
+			((ms % 1000) * 1_000_000) as u32,
+		);
+		uuid::Uuid::new_v7(ts)
+	}
+
+	#[tokio::test]
+	async fn outbox_pruning_drops_expired_entries_and_frontier_stays_single_key() {
+		use surrealdb_datastore::key::schema::{
+			AuthRevocationFrontierKey, AuthRevocationOutboxKey,
+		};
+		use surrealdb_datastore::values::auth_revocation::{
+			AUTH_REVOCATION_OUTBOX_RETENTION_MS, AuthRevocationFact,
+		};
+		use surrealdb_kvs::key::RawRange;
+
+		let ds = datastore_with_schema().await;
+		let now_ms = web_time::SystemTime::now()
+			.duration_since(web_time::SystemTime::UNIX_EPOCH)
+			.map(|d| d.as_millis() as u64)
+			.unwrap();
+		let old_ms = now_ms.saturating_sub(AUTH_REVOCATION_OUTBOX_RETENTION_MS + 60_000);
+		let recent_ms = now_ms.saturating_sub(60_000);
+		let old_id = uuidv7_at_ms(old_ms);
+		let recent_id = uuidv7_at_ms(recent_ms);
+
+		let txn = ds.transaction(Write).await.unwrap();
+		for (id, ms, principal) in
+			[(old_id, old_ms, "u:old"), (recent_id, recent_ms, "u:recent")]
+		{
+			let fact = AuthRevocationFact {
+				id,
+				ns: "test".to_string(),
+				db: "test".to_string(),
+				principal: principal.to_string(),
+				generation: uuid::Uuid::now_v7(),
+				revoked_at_ms: ms,
+			};
+			txn.set_key(
+				&AuthRevocationOutboxKey {
+					uid: id,
+				},
+				&fact,
+			)
+			.await
+			.unwrap();
+		}
+		txn.commit().await.unwrap();
+
+		let owner = Session::owner().with_ns("test").with_db("test");
+		let results = ds
+			.execute(
+				"DEFINE USER doomed ON DATABASE PASSWORD 'secret' ROLES OWNER; REMOVE USER doomed ON DATABASE;",
+				&owner,
+				None,
+			)
+			.await
+			.unwrap();
+		for result in results {
+			result.result.expect("DEFINE/REMOVE USER succeeded");
+		}
+
+		let facts = ds.auth_revocation_outbox_scan(None).await.unwrap();
+		assert!(
+			!facts.iter().any(|fact| fact.id == old_id),
+			"expired outbox entry must be pruned on the next revocation write: {facts:?}"
+		);
+		assert!(
+			facts.iter().any(|fact| fact.id == recent_id),
+			"unexpired outbox entry must be kept: {facts:?}"
+		);
+		let doomed = facts
+			.iter()
+			.find(|fact| fact.principal == user_principal("doomed"))
+			.expect("REMOVE USER writes a u:doomed outbox entry");
+
+		let txn = ds.transaction(Read).await.unwrap();
+		let keys = txn.keys_raw(RawRange::every_key(), 1000, 0, None).await.unwrap();
+		let frontier_keys: Vec<_> = keys.into_iter().filter(|k| k.starts_with(b"/!rv")).collect();
+		assert_eq!(frontier_keys.len(), 1, "frontier must remain a single key");
+		let frontier = txn.get_key(&AuthRevocationFrontierKey {}, None).await.unwrap();
+		txn.cancel().await.unwrap();
+		assert_eq!(frontier, Some(doomed.id.as_bytes().to_vec()));
+	}
+
+	#[tokio::test]
+	async fn remove_db_user_revokes_credential_session_on_peer_node() {
+		let ds_a = datastore_with_schema().await;
+		let ds_b = ds_a.fork_for_test_as_another_process(uuid::Uuid::new_v4());
+
+		let owner = Session::owner().with_ns("test").with_db("test");
+		let setup = ds_a
+			.execute(
+				"DEFINE USER victim ON DATABASE PASSWORD 'secret' ROLES OWNER; DEFINE USER bystander ON DATABASE PASSWORD 'secret' ROLES OWNER;",
+				&owner,
+				None,
+			)
+			.await
+			.unwrap();
+		for result in setup {
+			result.result.expect("user setup succeeded");
+		}
+
+		let signin_user = |user: &'static str| {
+			let mut vars = crate::types::PublicVariables::new();
+			vars.insert("ns", "test");
+			vars.insert("db", "test");
+			vars.insert("user", user);
+			vars.insert("pass", "secret");
+			vars
+		};
+		let mut victim_session = Session::default();
+		crate::iam::signin::signin(&ds_b, &mut victim_session, signin_user("victim"))
+			.await
+			.expect("victim signs in on peer");
+		let mut bystander_session = Session::default();
+		crate::iam::signin::signin(&ds_b, &mut bystander_session, signin_user("bystander"))
+			.await
+			.expect("bystander signs in on peer");
+		assert!(session_principals(&victim_session).contains(&user_principal("victim")));
+		assert!(session_principals(&bystander_session).contains(&user_principal("bystander")));
+		assert_eq!(verify_session_stamp(&ds_b, &victim_session).await.unwrap(), true);
+		assert_eq!(verify_session_stamp(&ds_b, &bystander_session).await.unwrap(), true);
+
+		let mut local_signals = ds_a.subscribe_auth_revocations();
+		let mut peer_signals = ds_b.subscribe_auth_revocations();
+
+		let remove = ds_a.execute("REMOVE USER victim ON DATABASE;", &owner, None).await.unwrap();
+		for result in remove {
+			result.result.expect("REMOVE USER succeeded");
+		}
+
+		match local_signals.try_recv().expect("local node broadcasts revocation fact") {
+			surrealdb_datastore::triggers::AuthRevocationSignal::Facts(facts) => {
+				assert!(facts.iter().any(|f| {
+					f.ns == "test" && f.db == "test" && f.principal == user_principal("victim")
+				}));
+			}
+			other => panic!("expected Facts signal on local node, got {other:?}"),
+		}
+		assert!(peer_signals.try_recv().is_err(), "no broadcast crosses processes");
+
+		let txn = ds_b.transaction(Write).await.unwrap();
+		ds_b.auth_revocation_heartbeat_check(&txn).await.unwrap();
+		txn.commit().await.unwrap();
+		let signal = peer_signals.try_recv().expect("peer heartbeat observes moved frontier");
+		assert!(matches!(signal, surrealdb_datastore::triggers::AuthRevocationSignal::Rescan));
+
+		let facts = ds_b.auth_revocation_outbox_scan(None).await.unwrap();
+		let victim_fact = facts
+			.iter()
+			.find(|f| f.principal == user_principal("victim"))
+			.expect("peer reads victim revocation fact");
+		assert!(session_matches_revocation(&victim_session, victim_fact));
+		assert!(!session_matches_revocation(&bystander_session, victim_fact));
+		assert_eq!(verify_session_stamp(&ds_b, &victim_session).await.unwrap(), false);
+		assert_eq!(verify_session_stamp(&ds_b, &bystander_session).await.unwrap(), true);
+
+		let mut retry_victim = Session::default();
+		assert!(
+			crate::iam::signin::signin(&ds_b, &mut retry_victim, signin_user("victim"))
+				.await
+				.is_err()
+		);
+		let mut retry_bystander = Session::default();
+		assert!(
+			crate::iam::signin::signin(&ds_b, &mut retry_bystander, signin_user("bystander"))
+				.await
+				.is_ok()
+		);
+	}
 }

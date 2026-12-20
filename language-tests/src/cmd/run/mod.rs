@@ -1267,6 +1267,21 @@ pub async fn schedule_run_remote(
 	}
 }
 
+/// Whether `key` is one of the two cluster-wide auth-revocation root
+/// infrastructure keys written by `REMOVE USER ... ON DATABASE` and
+/// `auth::revoke_*`:
+/// - `/!rv` (exact 4 bytes): the single frontier key overwritten in place and
+///   point-read by each node's membership heartbeat.
+/// - `/!ro{uid}` (exact 20 bytes, RFC 4122 UUIDv7): a time-ordered outbox entry
+///   bounded by `AUTH_REVOCATION_OUTBOX_RETENTION_MS` (1h) and pruned by
+///   subsequent revocation writes.
+fn is_auth_revocation_infra_key(key: &[u8]) -> bool {
+	if key == b"/!rv" {
+		return true;
+	}
+	key.len() == 20 && key.starts_with(b"/!ro") && (key[10] >> 4) == 7 && (key[12] & 0xc0) == 0x80
+}
+
 /// Checks for keys retained in the datastore after clean up which should not be there.
 async fn check_retained_keys(dbs: &Datastore) -> Result<Vec<Vec<u8>>> {
 	// `/!tl` are task-lease keys (e.g. written when the tombstone-reclaim task
@@ -1303,7 +1318,10 @@ async fn check_retained_keys(dbs: &Datastore) -> Result<Vec<Vec<u8>>> {
 	txn.cancel().await?;
 	Ok(res
 		.into_iter()
-		.filter(|key| !ALLOWED_KEY_PREFIXES.iter().any(|allowed| key.starts_with(allowed)))
+		.filter(|key| {
+			!ALLOWED_KEY_PREFIXES.iter().any(|allowed| key.starts_with(allowed))
+				&& !is_auth_revocation_infra_key(key)
+		})
 		.collect())
 }
 
@@ -1843,5 +1861,53 @@ mod tests {
 			matches!(result_b, TestTaskResult::Results { .. }),
 			"test B should produce query results, got {result_b:?}",
 		);
+	}
+
+	#[tokio::test]
+	async fn remove_db_user_leaves_only_revocation_infra_keys_and_other_leaks_still_fail() {
+		let dbs = base_datastore().await;
+
+		let case_a = case_from_source(
+			1,
+			"remove_db_user",
+			"/**\n[env]\nnamespace = true\ndatabase = true\nauth = { level = \"owner\" }\n*/\nDEFINE USER doomed ON DATABASE PASSWORD 'secret' ROLES OWNER;\nREMOVE USER doomed ON DATABASE;",
+		);
+		let run_a = make_run(case_a, Vec::new());
+		let mut exec_a = EmbeddedExecutor::new(Arc::clone(&dbs), RunMode::Request);
+		let result_a = run_test(&run_a, &mut exec_a).await.unwrap();
+		assert!(
+			matches!(result_a, TestTaskResult::Results { .. }),
+			"removing a database user should not trigger BadCleanup, got {result_a:?}",
+		);
+		let retained = check_retained_keys(&dbs).await.unwrap();
+		assert!(retained.is_empty(), "unexpected retained keys after REMOVE USER: {retained:?}");
+
+		let case_b = case_from_source(
+			2,
+			"next_query_after_remove_user",
+			"/**\n[env]\nnamespace = true\ndatabase = true\nauth = { level = \"owner\" }\n*/\nRETURN 1;",
+		);
+		let run_b = make_run(case_b, Vec::new());
+		let mut exec_b = EmbeddedExecutor::new(Arc::clone(&dbs), RunMode::Request);
+		let result_b = run_test(&run_b, &mut exec_b).await.unwrap();
+		assert!(
+			matches!(result_b, TestTaskResult::Results { .. }),
+			"subsequent test reusing the datastore should pass, got {result_b:?}",
+		);
+
+		assert!(is_auth_revocation_infra_key(b"/!rv"));
+		assert!(!is_auth_revocation_infra_key(b"/!rv_extra"));
+		assert!(!is_auth_revocation_infra_key(b"/!ro"));
+		assert!(!is_auth_revocation_infra_key(b"/!ro_not_a_uuid_0123"));
+		let non_v7 = [
+			b'/', b'!', b'r', b'o', 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0x4c, 0xde, 0x8f, 0x01,
+			0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+		];
+		assert!(!is_auth_revocation_infra_key(&non_v7));
+
+		let owner = Session::owner().with_ns("test").with_db("test");
+		dbs.execute("CREATE leak:1;", &owner, None).await.unwrap();
+		let leaked = check_retained_keys(&dbs).await.unwrap();
+		assert!(!leaked.is_empty(), "uncleaned user data must still be flagged as retained");
 	}
 }

@@ -116,9 +116,9 @@ impl Transaction {
 		let outbox_key = AuthRevocationOutboxKey {
 			uid: id,
 		};
+		self.prune_auth_revocation_outbox(revoked_at_ms).await?;
 		self.set_key(&outbox_key, &fact).await?;
 		self.set_key(&AuthRevocationFrontierKey {}, &id.as_bytes().to_vec()).await?;
-		self.prune_auth_revocation_outbox(revoked_at_ms).await?;
 		self.trigger_auth_revocation.store(true, std::sync::atomic::Ordering::Relaxed);
 		self.pending_auth_revocations.lock().push(fact.clone());
 		Ok(fact)
