@@ -1,0 +1,1094 @@
+name: Native quota v4 manual pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      git_sha:
+        description: "Exact 40-char commit SHA to test, build, and draft-release"
+        required: true
+        type: string
+        default: "af6bdfc9860ec9a79abbc4e2fda8b71b57f213d8"
+
+permissions: {}
+
+concurrency:
+  group: native-quota-v4-pack-${{ inputs.git_sha }}
+  cancel-in-progress: false
+
+env:
+  BUILD_FEATURES: "allocator,jwks,cjk,storage-rocksdb,storage-tikv"
+  IMAGE_REPOSITORY: "ghcr.io/mainlistactivity/surrealdb-native-quota"
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_MIN_STACK: "8388608"
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+  FREE_DISK_SCRIPT: |
+    echo "Disk before cleanup:"
+    df -h /
+    sudo rm -rf /usr/share/swift /usr/lib/jvm /opt/maven /usr/share/gradle* \
+      /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+      /usr/local/share/powershell /usr/local/share/vcpkg /usr/share/miniconda \
+      /usr/share/mono /var/lib/snapd /usr/local/share/chromium \
+      /usr/local/share/gecko_driver /opt/microsoft/msedge /usr/share/doc \
+      /usr/share/man /usr/share/az_* || true
+    sudo docker image prune --all --force || true
+    sudo apt-get clean || true
+    echo "Disk after cleanup:"
+    df -h /
+
+jobs:
+  qa-fast:
+    name: QA fast gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Validate git_sha
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid git_sha: $GIT_SHA" >&2; exit 1; }
+
+      - name: Free disk space
+        run: |
+          set -e
+          eval "$FREE_DISK_SCRIPT"
+
+      - name: Install native build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang llvm libclang-dev pkg-config perl make patch zlib1g-dev libssl-dev jq
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.git_sha }}
+          persist-credentials: false
+
+      - name: Install pinned nightly rustfmt
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with:
+          toolchain: "nightly-2026-05-11"
+          components: rustfmt
+
+      - name: Install Rust 1.95.0 (keep as default)
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt,clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-make and cargo-deny
+        run: |
+          cargo install --locked cargo-make
+          cargo install --locked cargo-deny@0.19.4
+
+      - name: Run fast QA checks
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          set -euo pipefail
+          QA="$RUNNER_TEMP/qa-fast"
+          mkdir -p "$QA"
+          RELEASE_VERSION="$(jq -er '.fork_release' compatibility/native-quota-v1.json)"
+          export SURREAL_BUILD_VERSION="$RELEASE_VERSION"
+          export SURREAL_BUILD_METADATA="sha.${GIT_SHA:0:12}"
+          export SURREAL_BUILD_GIT_SHA="$GIT_SHA"
+
+          run_qa() {
+            local name="$1"; shift
+            echo "=== QA: $name ==="
+            local rc=0
+            "$@" >"$QA/$name.log" 2>&1 || rc=$?
+            echo "$rc" > "$QA/$name.rc"
+            if [ "$rc" != 0 ]; then
+              tail -40 "$QA/$name.log" >&2
+              echo "QA failed: $name (rc=$rc)" >&2
+              exit 1
+            fi
+          }
+
+          run_qa fmt cargo make ci-fmt
+          run_qa parser-golden cargo make ci-parser-golden
+          run_qa supply-chain cargo deny check
+          run_qa capability cargo test --locked -p surrealdb-server capability::tests --lib
+          run_qa manifest-tests python3 -m unittest scripts/native-quota/test_release_manifest.py scripts/native-quota/test_rocksdb_performance_gate.py
+          run_qa compat-jq jq -e 'any(.backends[]; .name == "tikv" and .production and .hard_quota_certified and .persistent_restart_certified)' compatibility/native-quota-v1.json
+          run_qa quiesce-mem cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test quiesce_writes
+          run_qa egraph-dual cargo test --locked -p surrealdb-core --lib --features kv-mem forced_on_answers_equal
+          run_qa read-only-sweep cargo test --locked -p surrealdb-core --lib --features kv-mem read_only
+          run_qa quota-mem bash -c '
+            tests="$(cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test native_quota_backends -- --list)"
+            count="$(printf "%s\n" "$tests" | grep -c "^mem::quota_.*: test$" || true)"
+            [ "$count" -ge 5 ] || { echo "expected at least five mem quota contracts, found $count" >&2; exit 1; }
+            cargo test --locked -p surrealdb-core --no-default-features --features kv-mem,test-hooks --test native_quota_backends mem::quota_ -- --test-threads=1
+          '
+
+      - name: Upload qa-fast logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qa-logs-fast
+          path: ${{ runner.temp }}/qa-fast/
+          retention-days: 1
+          if-no-files-found: warn
+
+  qa-clippy:
+    name: QA clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Validate git_sha
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid git_sha: $GIT_SHA" >&2; exit 1; }
+
+      - name: Free disk space
+        run: |
+          set -e
+          eval "$FREE_DISK_SCRIPT"
+
+      - name: Install native build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang llvm libclang-dev pkg-config perl make patch zlib1g-dev libssl-dev jq
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.git_sha }}
+          persist-credentials: false
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with:
+          toolchain: "1.95.0"
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-make
+        run: cargo install --locked cargo-make
+
+      - name: Run ci-clippy
+        run: |
+          set -euo pipefail
+          QA="$RUNNER_TEMP/qa-clippy"
+          mkdir -p "$QA"
+          rc=0
+          cargo make ci-clippy >"$QA/clippy.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/clippy.rc"
+          if [ "$rc" != 0 ]; then
+            tail -50 "$QA/clippy.log" >&2
+            exit 1
+          fi
+
+      - name: Upload qa-clippy logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qa-logs-clippy
+          path: ${{ runner.temp }}/qa-clippy/
+          retention-days: 1
+          if-no-files-found: warn
+
+  qa-tikv:
+    name: QA TiKV contracts (amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Validate git_sha
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid git_sha: $GIT_SHA" >&2; exit 1; }
+
+      - name: Free disk space
+        run: |
+          set -e
+          eval "$FREE_DISK_SCRIPT"
+
+      - name: Install native build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang llvm libclang-dev pkg-config perl make patch zlib1g-dev libssl-dev iproute2 jq curl
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.git_sha }}
+          persist-credentials: false
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with:
+          toolchain: "1.95.0"
+
+      - name: Run TiKV contracts against disposable cluster
+        run: |
+          set -euo pipefail
+          QA="$RUNNER_TEMP/qa-tikv"
+          mkdir -p "$QA"
+          trap 'bash scripts/native-quota/disposable_tikv_ci.sh stop >>"$QA/tikv-cluster.log" 2>&1 || true' EXIT
+          bash scripts/native-quota/disposable_tikv_ci.sh start >"$QA/tikv-cluster.log" 2>&1
+
+          rc=0
+          SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379 \
+            cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,kv-mem,test-hooks --test quiesce_writes \
+            >"$QA/quiesce-tikv.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/quiesce-tikv.rc"
+          if [ "$rc" != 0 ]; then
+            tail -40 "$QA/quiesce-tikv.log" >&2
+            exit 1
+          fi
+
+          rc=0
+          SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379 \
+            cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,test-hooks --test native_quota_backends tikv::quota_ -- --test-threads=1 \
+            >"$QA/tikv-contracts.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/tikv-contracts.rc"
+          if [ "$rc" != 0 ]; then
+            tail -40 "$QA/tikv-contracts.log" >&2
+            exit 1
+          fi
+
+      - name: Upload qa-tikv logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qa-logs-tikv
+          path: ${{ runner.temp }}/qa-tikv/
+          retention-days: 1
+          if-no-files-found: warn
+
+  qa-lang:
+    name: QA language tests (mem)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Validate git_sha
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid git_sha: $GIT_SHA" >&2; exit 1; }
+
+      - name: Free disk space
+        run: |
+          set -e
+          eval "$FREE_DISK_SCRIPT"
+
+      - name: Install native build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang llvm libclang-dev pkg-config perl make patch zlib1g-dev libssl-dev
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.git_sha }}
+          persist-credentials: false
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with:
+          toolchain: "1.95.0"
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-make
+        run: cargo install --locked cargo-make
+
+      - name: Run ci-lang-test-mem
+        run: |
+          set -euo pipefail
+          QA="$RUNNER_TEMP/qa-lang"
+          mkdir -p "$QA"
+          rc=0
+          cargo make ci-lang-test-mem >"$QA/language-tests.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/language-tests.rc"
+          if [ "$rc" != 0 ]; then
+            tail -50 "$QA/language-tests.log" >&2
+            exit 1
+          fi
+
+      - name: Upload qa-lang logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qa-logs-lang
+          path: ${{ runner.temp }}/qa-lang/
+          retention-days: 1
+          if-no-files-found: warn
+
+  qa-workspace:
+    name: QA workspace tests (shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Validate git_sha
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid git_sha: $GIT_SHA" >&2; exit 1; }
+
+      - name: Free disk space
+        run: |
+          set -e
+          eval "$FREE_DISK_SCRIPT"
+
+      - name: Install native build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang llvm libclang-dev pkg-config perl make patch zlib1g-dev libssl-dev
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.git_sha }}
+          persist-credentials: false
+
+      - name: Install Rust 1.95.0 with wasm targets
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with:
+          toolchain: "1.95.0"
+          targets: wasm32-unknown-unknown,wasm32-wasip2
+
+      - name: Install cargo-nextest
+        run: cargo install --locked cargo-nextest
+
+      - name: Run workspace test shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          QA="$RUNNER_TEMP/qa-workspace-${SHARD}"
+          mkdir -p "$QA"
+          rc=0
+          cargo nextest run \
+            --locked \
+            --no-default-features \
+            --features "allocator,allocation-tracking,storage-mem,storage-surrealkv,scripting,http,jwks,surrealism,gql,surrealdb-embedded/kv-mem,surreal-ext/sign" \
+            --workspace --lib --bins --tests \
+            --exclude demo \
+            --exclude surrealdb-profiling \
+            --exclude surrealdb-wasm \
+            --exclude surrealdb-node \
+            --exclude surrealdb-edge-size-probe \
+            --exclude surrealdb-parser-size-probe \
+            --exclude surrealism-demo \
+            --partition "hash:${SHARD}/4" \
+            --test-threads 4 \
+            -- \
+            --skip api_integration \
+            --skip cli_integration \
+            --skip http_integration \
+            --skip ws_integration \
+            --skip graphql_integration \
+            --skip gql_integration \
+            >"$QA/workspace-tests-shard-${SHARD}.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/workspace-tests-shard-${SHARD}.rc"
+          if [ "$rc" != 0 ]; then
+            tail -60 "$QA/workspace-tests-shard-${SHARD}.log" >&2
+            exit 1
+          fi
+
+      - name: Upload workspace shard logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qa-logs-workspace-${{ matrix.shard }}
+          path: ${{ runner.temp }}/qa-workspace-${{ matrix.shard }}/
+          retention-days: 1
+          if-no-files-found: warn
+
+  qa-arm64-contracts:
+    name: QA native arm64 TiKV contracts
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Validate git_sha
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid git_sha: $GIT_SHA" >&2; exit 1; }
+
+      - name: Free disk space
+        run: |
+          set -e
+          eval "$FREE_DISK_SCRIPT"
+
+      - name: Install native build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang llvm libclang-dev pkg-config perl make patch zlib1g-dev libssl-dev iproute2 jq curl
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.git_sha }}
+          persist-credentials: false
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with:
+          toolchain: "1.95.0"
+
+      - name: Build, package, and natively execute arm64 contract tests
+        run: |
+          set -euo pipefail
+          QA="$RUNNER_TEMP/qa-arm64"
+          OUT="$RUNNER_TEMP/arm64-out"
+          mkdir -p "$QA" "$OUT/arm64-contract-tests"
+
+          rc=0
+          cargo test --locked -p surrealdb-core --no-default-features --features kv-tikv,kv-mem,test-hooks \
+            --test quiesce_writes --test native_quota_backends --no-run \
+            >"$QA/testbin-arm64.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/testbin-arm64.rc"
+          if [ "$rc" != 0 ]; then
+            tail -40 "$QA/testbin-arm64.log" >&2
+            exit 1
+          fi
+
+          found=0
+          for tb in quiesce_writes native_quota_backends; do
+            bin="$(ls -t "target/debug/deps/${tb}"-* 2>/dev/null | grep -v '\.d$' | head -1 || true)"
+            if [ -n "$bin" ] && [ -x "$bin" ]; then
+              cp "$bin" "$OUT/arm64-contract-tests/${tb}-aarch64"
+              chmod +x "$OUT/arm64-contract-tests/${tb}-aarch64"
+              found=$((found + 1))
+            fi
+          done
+          [ "$found" = 2 ] || { echo "Expected 2 arm64 contract binaries, found $found" >&2; exit 1; }
+
+          cat > "$OUT/arm64-contract-tests/README.md" <<'EOF'
+          # arm64 契约测试二进制（真机复验用）
+
+          在 aarch64 Linux 主机上使用一次性 TiKV（v8.5.0）执行：
+
+          ```bash
+          export SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379
+          ./quiesce_writes-aarch64
+          ./native_quota_backends-aarch64 tikv::quota_ --test-threads=1
+          ```
+          EOF
+          ( cd "$OUT" && tar -zcf arm64-contract-tests.tar.gz arm64-contract-tests )
+
+          trap 'bash scripts/native-quota/disposable_tikv_ci.sh stop >>"$QA/tikv-arm64-cluster.log" 2>&1 || true' EXIT
+          bash scripts/native-quota/disposable_tikv_ci.sh start >"$QA/tikv-arm64-cluster.log" 2>&1
+
+          rc=0
+          SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379 \
+            "$OUT/arm64-contract-tests/quiesce_writes-aarch64" >"$QA/quiesce-tikv-arm64.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/quiesce-tikv-arm64.rc"
+          if [ "$rc" != 0 ]; then
+            tail -40 "$QA/quiesce-tikv-arm64.log" >&2
+            exit 1
+          fi
+
+          rc=0
+          SURREAL_TIKV_TEST_ALLOW_DESTRUCTIVE=1 SURREAL_TIKV_TEST_ENDPOINT=127.0.0.1:2379 \
+            "$OUT/arm64-contract-tests/native_quota_backends-aarch64" tikv::quota_ --test-threads=1 \
+            >"$QA/tikv-contracts-arm64.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/tikv-contracts-arm64.rc"
+          if [ "$rc" != 0 ]; then
+            tail -40 "$QA/tikv-contracts-arm64.log" >&2
+            exit 1
+          fi
+
+      - name: Upload arm64 contract test archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: arm64-contract-tests
+          path: ${{ runner.temp }}/arm64-out/arm64-contract-tests.tar.gz
+          retention-days: 1
+
+      - name: Upload qa-arm64 logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qa-logs-arm64
+          path: ${{ runner.temp }}/qa-arm64/
+          retention-days: 1
+          if-no-files-found: warn
+
+  build-cli:
+    name: Build CLI (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: amd64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - platform: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Validate git_sha
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid git_sha: $GIT_SHA" >&2; exit 1; }
+
+      - name: Free disk space
+        run: |
+          set -e
+          eval "$FREE_DISK_SCRIPT"
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.git_sha }}
+          persist-credentials: false
+
+      - name: Build binary in RockyLinux 9 builder container
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          QA="$RUNNER_TEMP/build-${PLATFORM}-qa"
+          OUT="$RUNNER_TEMP/build-${PLATFORM}-out"
+          mkdir -p "$QA" "$OUT/surreal-native-quota.linux-${PLATFORM}"
+
+          RELEASE_VERSION="$(jq -er '.fork_release' compatibility/native-quota-v1.json)"
+          case "$RELEASE_VERSION" in
+            *-native-quota.*) ;;
+            *) echo "fork_release missing -native-quota.N suffix: $RELEASE_VERSION" >&2; exit 1 ;;
+          esac
+          SHORT_SHA="${GIT_SHA:0:12}"
+
+          docker build --target builder --file docker/Dockerfile --tag surreal-v4-builder . >"$QA/builder-image-${PLATFORM}.log" 2>&1
+
+          rc=0
+          docker run --rm \
+            -v "$PWD:/surrealdb" \
+            -e CARGO_INCREMENTAL=0 \
+            -e CARGO_NET_RETRY=10 \
+            -e SURREAL_BUILD_VERSION="$RELEASE_VERSION" \
+            -e SURREAL_BUILD_METADATA="sha.${SHORT_SHA}" \
+            -e SURREAL_BUILD_GIT_SHA="$GIT_SHA" \
+            surreal-v4-builder \
+            --locked --profile release-thin --target "$TARGET" \
+            --no-default-features --features "$BUILD_FEATURES" \
+            >"$QA/build-${PLATFORM}.log" 2>&1 || rc=$?
+          echo "$rc" > "$QA/build-${PLATFORM}.rc"
+          if [ "$rc" != 0 ]; then
+            tail -60 "$QA/build-${PLATFORM}.log" >&2
+            exit 1
+          fi
+
+          sudo chown -R "$(id -u):$(id -g)" "target/${TARGET}/release-thin/surreal"
+          cp "target/${TARGET}/release-thin/surreal" "$OUT/surreal-native-quota.linux-${PLATFORM}/surreal"
+          chmod +x "$OUT/surreal-native-quota.linux-${PLATFORM}/surreal"
+
+          # Capture rustc version from builder container for build-identity.json
+          docker run --rm --entrypoint rustc surreal-v4-builder --version > "$QA/rustc-${PLATFORM}.txt"
+
+          # Version string assertion
+          ver_out="$("$OUT/surreal-native-quota.linux-${PLATFORM}/surreal" version 2>&1)"
+          echo "${PLATFORM}: ${ver_out}" | tee "$QA/version-assert-${PLATFORM}.log"
+          case "$ver_out" in
+            *"$RELEASE_VERSION"*) ;;
+            *) echo "${PLATFORM} missing release version ${RELEASE_VERSION}" >&2; exit 1 ;;
+          esac
+          case "$ver_out" in
+            *"sha.${SHORT_SHA}"*) ;;
+            *) echo "${PLATFORM} version sha mismatch (expected sha.${SHORT_SHA})" >&2; exit 1 ;;
+          esac
+          echo "0" > "$QA/version-assert-${PLATFORM}.rc"
+
+          # Distro compatibility smoke tests
+          for distro in ubuntu:24.04 rockylinux/rockylinux:10 debian:12; do
+            docker run --rm \
+              -v "$OUT/surreal-native-quota.linux-${PLATFORM}/surreal:/surreal:ro" \
+              "$distro" /surreal version >>"$QA/distro-smoke-${PLATFORM}.log" 2>&1
+          done
+
+          ( cd "$OUT/surreal-native-quota.linux-${PLATFORM}" \
+            && tar -zcf "../surreal-native-quota.linux-${PLATFORM}.tgz" surreal \
+            && sha256sum "../surreal-native-quota.linux-${PLATFORM}.tgz" | cut -d' ' -f1 > "../surreal-native-quota.linux-${PLATFORM}.txt" )
+
+      - name: Upload CLI tarball and checksum
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cli-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/build-${{ matrix.platform }}-out/surreal-native-quota.linux-${{ matrix.platform }}.tgz
+            ${{ runner.temp }}/build-${{ matrix.platform }}-out/surreal-native-quota.linux-${{ matrix.platform }}.txt
+          retention-days: 1
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qa-logs-build-${{ matrix.platform }}
+          path: ${{ runner.temp }}/build-${{ matrix.platform }}-qa/
+          retention-days: 1
+          if-no-files-found: warn
+
+  package-and-draft:
+    name: Package OCI, verify, and create draft Release
+    needs:
+      - qa-fast
+      - qa-clippy
+      - qa-tikv
+      - qa-lang
+      - qa-workspace
+      - qa-arm64-contracts
+      - build-cli
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Validate git_sha
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid git_sha: $GIT_SHA" >&2; exit 1; }
+
+      - name: Free disk space
+        run: |
+          set -e
+          eval "$FREE_DISK_SCRIPT"
+
+      - name: Install packaging tools and pinned Trivy
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo jq curl iproute2 ca-certificates
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o /tmp/trivy.tgz
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/trivy.tgz -C /usr/local/bin trivy
+          rm -f /tmp/trivy.tgz
+          trivy --version
+
+      - name: Checkout candidate commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.git_sha }}
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4.0.0
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Download build and QA artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: ${{ runner.temp }}/downloaded
+
+      - name: Assemble binaries, build multi-arch OCI archive, and validate layout
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          set -euo pipefail
+          DL="$RUNNER_TEMP/downloaded"
+          ART="$RUNNER_TEMP/artifacts"
+          QA="$RUNNER_TEMP/qa-all"
+          EXT="$RUNNER_TEMP/oci-extract"
+          mkdir -p "$ART" "$QA" "$EXT"
+
+          # Collect all QA logs
+          for d in "$DL"/qa-logs-*; do
+            [ -d "$d" ] && cp -a "$d"/. "$QA"/
+          done
+
+          # Collect arm64 contract tests archive
+          cp "$DL/arm64-contract-tests/arm64-contract-tests.tar.gz" "$ART/arm64-contract-tests.tar.gz"
+
+          # Unpack CLI tarballs and verify checksums
+          for platform in amd64 arm64; do
+            cp "$DL/cli-${platform}/surreal-native-quota.linux-${platform}.tgz" "$ART/"
+            cp "$DL/cli-${platform}/surreal-native-quota.linux-${platform}.txt" "$ART/"
+            expected="$(cat "$ART/surreal-native-quota.linux-${platform}.txt")"
+            actual="$(sha256sum "$ART/surreal-native-quota.linux-${platform}.tgz" | cut -d' ' -f1)"
+            [ "$expected" = "$actual" ] || { echo "${platform} tgz sha mismatch" >&2; exit 1; }
+            mkdir -p "$ART/surreal-native-quota.linux-${platform}"
+            tar -xzf "$ART/surreal-native-quota.linux-${platform}.tgz" -C "$ART/surreal-native-quota.linux-${platform}"
+            chmod +x "$ART/surreal-native-quota.linux-${platform}/surreal"
+            cp "$ART/surreal-native-quota.linux-${platform}/surreal" "$ART/surreal-native-quota.linux-${platform}.bin"
+          done
+
+          # Build multi-arch OCI archive
+          OCI_TAR="$ART/native-quota-image.oci.tar"
+          manifest_revision="$(jq -er '.manifest_revision // "unknown"' compatibility/native-quota-v1.json)"
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file docker/Dockerfile --target prod-ci \
+            --build-arg ARTIFACT_PREFIX=surreal-native-quota \
+            --sbom=true --provenance=false \
+            --label "org.opencontainers.image.revision=$GIT_SHA" \
+            --label "io.mainlistactivity.surrealdb.manifest-revision=$manifest_revision" \
+            --label "io.mainlistactivity.surrealdb.channel=candidate" \
+            --output "type=oci,dest=$OCI_TAR" \
+            "$ART" >"$QA/image-build.log" 2>&1
+
+          # Validate OCI layout and extract identity + inner index
+          IMAGE_DIGEST="$(python3 - "$OCI_TAR" "$EXT" "$ART/native-quota-image.index.json" "$ART/native-quota-image.identity.json" <<'PYOCI'
+          import hashlib, json, os, shutil, sys, tarfile
+          tar_path, ex, out_index, out_identity = sys.argv[1:]
+          if os.path.isdir(ex):
+              shutil.rmtree(ex)
+          os.makedirs(ex, exist_ok=True)
+          with tarfile.open(tar_path) as tf:
+              names = tf.getnames()
+              assert 'oci-layout' in names, 'missing oci-layout'
+              assert 'index.json' in names, 'missing index.json'
+              assert not any(n.endswith('.json') and '/' not in n and n != 'index.json' for n in names if not n.startswith('blobs/')), 'unexpected docker-save manifest.json'
+              tf.extractall(ex, filter='data')
+          blobdir = os.path.join(ex, 'blobs', 'sha256')
+          for fn in os.listdir(blobdir):
+              h = hashlib.sha256(open(os.path.join(blobdir, fn), 'rb').read()).hexdigest()
+              assert h == fn, f'corrupt blob {fn}'
+          outer = json.load(open(os.path.join(ex, 'index.json')))
+          top = outer['manifests'][0]
+          index_digest = top['digest']
+          inner_blob = os.path.join(blobdir, index_digest.split(':', 1)[1])
+          assert os.path.exists(inner_blob), 'missing inner index blob'
+          inner = json.load(open(inner_blob))
+          with open(out_index, 'w') as f:
+              json.dump(inner, f, indent=2)
+          platforms = {}
+          for entry in inner['manifests']:
+              plat = entry.get('platform') or {}
+              if plat.get('os') != 'linux' or plat.get('architecture') not in {'amd64', 'arm64'}:
+                  continue
+              arch = plat['architecture']
+              mdigest = entry['digest']
+              manifest = json.load(open(os.path.join(blobdir, mdigest.split(':', 1)[1])))
+              cdigest = manifest['config']['digest']
+              assert cdigest.startswith('sha256:') and len(cdigest) == 71
+              platforms[arch] = {
+                  'manifest_digest': mdigest,
+                  'config_digest': cdigest,
+                  'image_id': cdigest.split(':', 1)[1],
+              }
+          assert set(platforms) == {'amd64', 'arm64'}, f'unexpected platforms: {platforms.keys()}'
+          with open(out_identity, 'w') as f:
+              json.dump({'index_digest': index_digest, 'platforms': platforms}, f, indent=2, sort_keys=True)
+              f.write('\n')
+          print(index_digest)
+          PYOCI
+          )"
+          echo "IMAGE_DIGEST=$IMAGE_DIGEST" >> "$GITHUB_ENV"
+          echo "OCI layout OK: $IMAGE_DIGEST"
+
+      - name: Smoke test both container architectures and capture capabilities
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+        run: |
+          set -euo pipefail
+          ART="$RUNNER_TEMP/artifacts"
+          QA="$RUNNER_TEMP/qa-all"
+          OCI_TAR="$ART/native-quota-image.oci.tar"
+          trap 'bash scripts/native-quota/disposable_tikv_ci.sh stop >>"$QA/tikv-smoke-cluster.log" 2>&1 || true' EXIT
+          bash scripts/native-quota/disposable_tikv_ci.sh start >"$QA/tikv-smoke-cluster.log" 2>&1
+
+          for arch in amd64 arm64; do
+            dtar="$RUNNER_TEMP/image-${arch}.docker.tar"
+            skopeo copy --override-arch "$arch" "oci-archive:$OCI_TAR" "docker-archive:${dtar}:surreal-v4-smoke:${arch}" >>"$QA/smoke.log" 2>&1
+            docker load -i "$dtar" >>"$QA/smoke.log" 2>&1
+            cid="$(docker run -d --platform "linux/${arch}" --network host \
+              "surreal-v4-smoke:${arch}" start --bind 127.0.0.1:8000 --log info --user root --pass root tikv://127.0.0.1:2379)"
+            sleep 2
+            state="$(docker inspect "$cid" --format '{{.State.Status}}' 2>/dev/null || echo gone)"
+            [ "$state" = running ] || { docker logs "$cid" 2>&1 | tail -20 >&2; docker rm -f "$cid" >/dev/null 2>&1 || true; exit 1; }
+            ready=false
+            for _ in $(seq 1 180); do
+              if curl -fsS --max-time 5 'http://127.0.0.1:8000/ready?require=native-quota-v1' >/dev/null 2>&1; then
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+            if [ "$ready" != true ]; then
+              docker logs "$cid" 2>&1 | tail -30 >&2 || true
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+              exit 1
+            fi
+            curl -fsS --max-time 5 http://127.0.0.1:8000/capabilities > "$ART/native-quota-capabilities.${arch}.json"
+            jq -e --arg sha "$GIT_SHA" '
+              .build.git_sha == $sha
+              and .storage.backend == "tikv"
+              and .storage.ready
+              and .backend.production
+              and .backend.hard_quota_certified
+              and .backend.persistent_restart_certified' "$ART/native-quota-capabilities.${arch}.json" >/dev/null
+            docker rm -f "$cid" >/dev/null 2>&1 || true
+            echo "linux/${arch} capabilities PASS" >> "$QA/smoke.log"
+          done
+          cp "$ART/native-quota-capabilities.arm64.json" "$ART/native-quota-capabilities.json"
+
+      - name: Provisioning benchmark (informational)
+        run: |
+          set -euo pipefail
+          ART="$RUNNER_TEMP/artifacts"
+          QA="$RUNNER_TEMP/qa-all"
+          CK_DIR="$RUNNER_TEMP/surreal_ck"
+          if git clone --depth 1 --filter=blob:none --sparse https://github.com/MainListActivity/surreal_ck.git "$CK_DIR" >>"$QA/perf-bench.log" 2>&1 \
+            && (cd "$CK_DIR" && git sparse-checkout set shared/sql/workspace-template .env.example >>"$QA/perf-bench.log" 2>&1); then
+            TEMPLATE_DIR="$CK_DIR/shared/sql/workspace-template"
+            NEWBIN="$ART/surreal-native-quota.linux-amd64/surreal"
+            OLDBIN="$RUNNER_TEMP/surreal-oldprod"
+            pin_line="$(grep -E '^# ghcr\.io/mainlistactivity/surrealdb-native-quota@sha256:[0-9a-f]{64}$' "$CK_DIR/.env.example" | head -1 || true)"
+            if [ -n "$pin_line" ] && docker pull -q "${pin_line#'# '}" >>"$QA/perf-bench.log" 2>&1; then
+              oc="$(docker create "${pin_line#'# '}")"
+              docker cp "$oc:/surreal" "$OLDBIN"
+              docker rm "$oc" >/dev/null 2>&1 || true
+              chmod +x "$OLDBIN"
+            fi
+            if [ -x "$OLDBIN" ] && [ -d "$TEMPLATE_DIR" ]; then
+              trap 'bash scripts/native-quota/disposable_tikv_ci.sh stop >>"$QA/tikv-perf-cluster.log" 2>&1 || true' EXIT
+              perf_rc=0
+              bash scripts/native-quota/disposable_tikv_ci.sh start >>"$QA/tikv-perf-cluster.log" 2>&1 || perf_rc=$?
+              if [ "$perf_rc" = 0 ]; then
+                python3 scripts/native-quota/provisioning_bench.py "$NEWBIN" "$TEMPLATE_DIR" "$RUNNER_TEMP/perf-new.json" >"$QA/perf-new.log" 2>&1 || perf_rc=$?
+              fi
+              bash scripts/native-quota/disposable_tikv_ci.sh stop >>"$QA/tikv-perf-cluster.log" 2>&1 || true
+              if [ "$perf_rc" = 0 ]; then
+                bash scripts/native-quota/disposable_tikv_ci.sh start >>"$QA/tikv-perf-cluster.log" 2>&1 || perf_rc=$?
+              fi
+              if [ "$perf_rc" = 0 ]; then
+                python3 scripts/native-quota/provisioning_bench.py "$OLDBIN" "$TEMPLATE_DIR" "$RUNNER_TEMP/perf-old.json" >"$QA/perf-old.log" 2>&1 || perf_rc=$?
+              fi
+              bash scripts/native-quota/disposable_tikv_ci.sh stop >>"$QA/tikv-perf-cluster.log" 2>&1 || true
+              if [ "$perf_rc" = 0 ]; then
+                python3 - "$RUNNER_TEMP/perf-new.json" "$RUNNER_TEMP/perf-old.json" "$ART/perf-provisioning.json" <<'PYPERF'
+          import json, sys
+          new = json.load(open(sys.argv[1]))
+          old = json.load(open(sys.argv[2]))
+          out = {
+              "status": "measured",
+              "note": "x86 comparison (informational, non-gating)",
+              "candidate": {"total_seconds": new["total_seconds"], "version": new["binary_version"][:80]},
+              "previous": {"total_seconds": old["total_seconds"], "version": old["binary_version"][:80]},
+              "ratio_new_over_old": round(new["total_seconds"] / max(old["total_seconds"], 0.001), 3),
+          }
+          json.dump(out, open(sys.argv[3], "w"), indent=2)
+          PYPERF
+              else
+                echo "{\"status\":\"error\",\"reason\":\"informational provisioning benchmark failed rc=$perf_rc\"}" > "$ART/perf-provisioning.json"
+              fi
+            else
+              echo '{"status":"absent","reason":"previous production pin image unavailable in anonymous pull"}' > "$ART/perf-provisioning.json"
+            fi
+          else
+            echo '{"status":"absent","reason":"surreal_ck template checkout unavailable"}' > "$ART/perf-provisioning.json"
+          fi
+
+      - name: Run Trivy vulnerability gate and generate arm64 SPDX SBOM
+        run: |
+          set -euo pipefail
+          ART="$RUNNER_TEMP/artifacts"
+          QA="$RUNNER_TEMP/qa-all"
+          OCI_TAR="$ART/native-quota-image.oci.tar"
+          : > "$QA/trivy.log"
+          total_count=0
+          merged='{"Results":[]}'
+          for arch in amd64 arm64; do
+            dtar="$RUNNER_TEMP/image-${arch}.docker.tar"
+            if [ ! -f "$dtar" ]; then
+              skopeo copy --override-arch "$arch" "oci-archive:$OCI_TAR" "docker-archive:$dtar" >>"$QA/trivy.log" 2>&1
+            fi
+            trivy image --input "$dtar" --format json --severity HIGH,CRITICAL --ignore-unfixed \
+              --output "$RUNNER_TEMP/trivy-${arch}.json" >>"$QA/trivy.log" 2>&1
+            c="$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length' "$RUNNER_TEMP/trivy-${arch}.json")"
+            echo "${arch}: ${c} fixed HIGH/CRITICAL" >> "$QA/trivy.log"
+            total_count=$((total_count + c))
+            merged="$(jq -s '.[0].Results += .[1].Results | .[0]' <(echo "$merged") "$RUNNER_TEMP/trivy-${arch}.json")"
+          done
+          echo "$merged" | jq '.Results |= map(select(.Vulnerabilities != null))' > "$ART/native-quota-image.vulnerabilities.json"
+          [ "$total_count" -eq 0 ] || { echo "$total_count fixed HIGH/CRITICAL vulnerabilities found" >&2; exit 1; }
+          trivy image --input "$RUNNER_TEMP/image-arm64.docker.tar" --format spdx-json \
+            --output "$ART/native-quota-image.spdx.json" >>"$QA/trivy.log" 2>&1
+
+      - name: Render receipt, evidence notes, build-identity, and SHA256SUMS
+        env:
+          GIT_SHA: ${{ inputs.git_sha }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ART="$RUNNER_TEMP/artifacts"
+          QA="$RUNNER_TEMP/qa-all"
+          SRC="$GITHUB_WORKSPACE"
+
+          # Signature & SLSA provenance are honestly absent in this manual route-1A workflow.
+          printf '%s\n' '{"statement_type":"absent","reason":"route-1A manual workflow does not issue cosign keyless signature or SLSA provenance; not forged"}' \
+            > "$ART/native-quota-image.provenance.intoto.jsonl"
+          cat > "$ART/image-signature-verification.json" <<'EOF'
+          {
+            "status": "absent",
+            "reason": "route-1A manual workflow does not perform cosign keyless signing; not forged",
+            "provenance": "absent-same-reason"
+          }
+          EOF
+
+          ( cd "$ART" && python3 "$SRC/scripts/native-quota/release_manifest.py" render \
+            --compatibility "$SRC/compatibility/native-quota-v1.json" \
+            --capability native-quota-capabilities.json \
+            --backend tikv \
+            --artifacts-dir . \
+            --sbom native-quota-image.spdx.json \
+            --provenance native-quota-image.provenance.intoto.jsonl \
+            --image-index native-quota-image.index.json \
+            --image-identity native-quota-image.identity.json \
+            --vulnerability-report native-quota-image.vulnerabilities.json \
+            --image-signature-verification image-signature-verification.json \
+            --git-sha "$GIT_SHA" \
+            --image-digest "$IMAGE_DIGEST" \
+            --repository "$IMAGE_REPOSITORY" \
+            --source-repository "MainListActivity/surrealdb" \
+            --ci-run-url "$RUN_URL" \
+            --output native-quota-release-candidate.json ) >"$QA/receipt.log" 2>&1
+
+          cat > "$ART/EVIDENCE-LEVELS.md" <<EOF
+          # 证据等级如实标注（GitHub Actions route 1A, $GIT_SHA）
+
+          - 运行链接：$RUN_URL
+          - 全量 QA（fmt / parser-golden / clippy / cargo-deny / capability / manifest-tests / quiesce / egraph-dual / read-only-sweep / quota-mem / TiKV 契约 / language-tests / workspace-tests 4 分片）在 \`ubuntu-24.04\` 原生运行
+          - arm64 契约测试（\`quiesce_writes\` 与 \`native_quota_backends tikv::quota_\`）在 \`ubuntu-24.04-arm\` 原生真机与一次性 TiKV 集群运行（非 qemu 模拟）
+          - 双架构 CLI 均在 RockyLinux 9（\`gcc-toolset-13\`，glibc 2.34）builder 容器中原生编译，特性与生产 v3（\`075ceac3\`）一致：\`$BUILD_FEATURES\`（\`--no-default-features\`）
+          - 无 keyless 签名、无 SLSA provenance（本手动 workflow 未申请 OIDC 签发，如实标为 \`absent\`，未伪造）
+          - 仍需由独立机器执行 \`sck-candidate-verify.py\` 与 \`sck-dual-node-drill.py\` 复验收口
+          EOF
+
+          rustc_ver="$(cat "$QA/rustc-amd64.txt" 2>/dev/null || echo unknown)"
+          jq -n \
+            --arg git_sha "$GIT_SHA" \
+            --arg features "$BUILD_FEATURES" \
+            --arg toolchain "$rustc_ver" \
+            --arg image_digest "$IMAGE_DIGEST" \
+            '{git_sha: $git_sha, storage_backend: "tikv", build_features: $features, toolchain: $toolchain, image_digest: $image_digest}' \
+            > "$ART/build-identity.json"
+
+          ( cd "$QA" && tar -zcf "$ART/qa-logs.tar.gz" . )
+
+          ( cd "$ART" && sha256sum \
+            arm64-contract-tests.tar.gz \
+            build-identity.json \
+            EVIDENCE-LEVELS.md \
+            image-signature-verification.json \
+            native-quota-capabilities.json \
+            native-quota-image.identity.json \
+            native-quota-image.oci.tar \
+            native-quota-image.provenance.intoto.jsonl \
+            native-quota-image.spdx.json \
+            native-quota-image.vulnerabilities.json \
+            native-quota-release-candidate.json \
+            perf-provisioning.json \
+            qa-logs.tar.gz \
+            surreal-native-quota.linux-amd64.bin \
+            surreal-native-quota.linux-amd64.tgz \
+            surreal-native-quota.linux-amd64.txt \
+            surreal-native-quota.linux-arm64.bin \
+            surreal-native-quota.linux-arm64.tgz \
+            surreal-native-quota.linux-arm64.txt ) > "$ART/SHA256SUMS"
+
+          ls -lh "$ART"
+
+      - name: Upload draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_SHA: ${{ inputs.git_sha }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ART="$RUNNER_TEMP/artifacts"
+          RELEASE_TAG="candidate-${GIT_SHA}"
+          if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          gh api "repos/${{ github.repository }}/commits/${GIT_SHA}" >/dev/null
+          cd "$ART"
+          gh release create "$RELEASE_TAG" \
+            --repo "${{ github.repository }}" \
+            --draft \
+            --target "$GIT_SHA" \
+            --title "native-quota candidate ${GIT_SHA} (actions route 1A)" \
+            --notes "GitHub Actions route-1A candidate (${RUN_URL}). 证据等级见 EVIDENCE-LEVELS.md。无 keyless 签名、无 SLSA provenance（如实缺席）。storage_backend=tikv；features=${BUILD_FEATURES}（--no-default-features，与生产 v3 075ceac3 一致）。" \
+            native-quota-image.identity.json \
+            native-quota-image.oci.tar \
+            SHA256SUMS \
+            native-quota-release-candidate.json \
+            native-quota-capabilities.json \
+            image-signature-verification.json \
+            native-quota-image.spdx.json \
+            native-quota-image.vulnerabilities.json \
+            native-quota-image.provenance.intoto.jsonl \
+            EVIDENCE-LEVELS.md \
+            build-identity.json \
+            qa-logs.tar.gz \
+            arm64-contract-tests.tar.gz \
+            perf-provisioning.json \
+            surreal-native-quota.linux-amd64.tgz \
+            surreal-native-quota.linux-arm64.tgz \
+            surreal-native-quota.linux-amd64.bin \
+            surreal-native-quota.linux-arm64.bin \
+            surreal-native-quota.linux-amd64.txt \
+            surreal-native-quota.linux-arm64.txt
