@@ -377,7 +377,7 @@ jobs:
 
           run_check fmt cargo make ci-fmt
           run_check lang-harness-tests cargo test --locked --manifest-path language-tests/Cargo.toml --bin surrealql-test
-          run_check core-revocation-tests cargo test --locked -p surrealdb-core --lib --no-default-features --features kv-mem iam::revocation::tests
+          run_check core-revocation-tests cargo test --locked -p surrealdb-core --lib --no-default-features --features kv-mem,crypto-password iam::revocation::tests
           run_check server-revocation-tests cargo test --locked -p surrealdb-server --lib --features storage-mem revoke::tests
 
       - name: Upload qa-revocation logs
