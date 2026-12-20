@@ -651,7 +651,7 @@ mod tests {
 		});
 
 		let signin_vars = |user: &'static str| {
-			let mut vars = surrealdb_core::types::PublicVariables::new();
+			let mut vars = surrealdb_types::Variables::new();
 			vars.insert("ns", "test");
 			vars.insert("db", "test");
 			vars.insert("user", user);
