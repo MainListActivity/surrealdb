@@ -116,12 +116,66 @@ impl Transaction {
 		let outbox_key = AuthRevocationOutboxKey {
 			uid: id,
 		};
+		self.prune_auth_revocation_outbox(revoked_at_ms).await?;
 		self.set_key(&outbox_key, &fact).await?;
 		self.set_key(&AuthRevocationFrontierKey {}, &id.as_bytes().to_vec()).await?;
-		self.prune_auth_revocation_outbox(revoked_at_ms).await?;
 		self.trigger_auth_revocation.store(true, std::sync::atomic::Ordering::Relaxed);
 		self.pending_auth_revocations.lock().push(fact.clone());
 		Ok(fact)
+	}
+
+	/// Write the revocation a database-user deletion implies, in the same
+	/// transaction: the credential's removal and the fact enforcing it share
+	/// one fate, however the deletion was reached. The fact carries the
+	/// catalog names because session matching compares against what sessions
+	/// spell; the ids the key carries are resolved against the catalog the
+	/// transaction already reads.
+	pub async fn revoke_db_user_credential(
+		&self,
+		ns: crate::catalog::NamespaceId,
+		db: crate::catalog::DatabaseId,
+		user: &str,
+	) -> Result<()> {
+		// The name resolution reads the catalog at write time — a runtime load
+		// the storage layer makes, not a compilation input, so it is declared
+		// unsealed the way `layout_tb`'s reads are. A program running sealed
+		// (the speculative pass of a removal statement) reaches this hook the
+		// same as the real pass; both write into their own transaction and only
+		// the real one commits.
+		crate::catalog_reads::sealed(false, self.revoke_db_user_credential_body(ns, db, user)).await
+	}
+
+	async fn revoke_db_user_credential_body(
+		&self,
+		ns: crate::catalog::NamespaceId,
+		db: crate::catalog::DatabaseId,
+		user: &str,
+	) -> Result<()> {
+		let Some(ns_def) = crate::catalog::providers::NamespaceProvider::all_ns(self, None)
+			.await?
+			.iter()
+			.find(|def| def.namespace_id == ns)
+			.cloned()
+		else {
+			// The namespace is gone in the same transaction — its databases
+			// and sessions go with it, so there is nothing left to enforce.
+			return Ok(());
+		};
+		let Some(db_def) = crate::catalog::providers::DatabaseProvider::all_db(self, ns, None)
+			.await?
+			.iter()
+			.find(|def| def.database_id == db)
+			.cloned()
+		else {
+			return Ok(());
+		};
+		let now_ms = web_time::SystemTime::now()
+			.duration_since(web_time::SystemTime::UNIX_EPOCH)
+			.map(|d| d.as_millis() as u64)
+			.unwrap_or(0);
+		let principal = format!("u:{user}");
+		self.revoke_auth_principal(ns, db, &ns_def.name, &db_def.name, &principal, now_ms).await?;
+		Ok(())
 	}
 
 	/// Delete the outbox entries older than the retention. Bounded by the

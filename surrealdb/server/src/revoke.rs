@@ -194,7 +194,17 @@ async fn receive(
 	headers: HeaderMap,
 	body: Bytes,
 ) -> StatusCode {
-	let Some(key) = config().key.as_ref() else {
+	receive_with_key(app, rpc, headers, body, config().key.as_ref()).await
+}
+
+async fn receive_with_key(
+	app: AppState,
+	rpc: Arc<RpcState>,
+	headers: HeaderMap,
+	body: Bytes,
+	expected_key: Option<&HeaderValue>,
+) -> StatusCode {
+	let Some(key) = expected_key else {
 		return StatusCode::NOT_FOUND;
 	};
 	if !valid_key(headers.get(SECRET_HEADER), key) {
@@ -453,7 +463,23 @@ pub(crate) async fn watch(ds: Arc<Datastore>, rpc: Arc<RpcState>, canceller: Can
 				// that the node is still proving it can reach the store at
 				// all, and startup is not evidence of a partition.
 				if armed {
-					close_all(&rpc).await;
+					// Distinguish why no heartbeat has committed. A store that
+					// will not take the probe write is unreachable: every user
+					// operation is failing on its own, queries are refused at
+					// the fence once it lapses, and a mass-close would only
+					// charge a reconnection storm against the recovery. A store
+					// that takes the probe while the heartbeat task commits
+					// nothing is the failure this failsafe exists for — the
+					// revocation channel is wedged on a live store — and the
+					// node closes every connection it cannot vouch for.
+					match ds.auth_revocation_probe().await {
+						Ok(()) => {
+							close_all(&rpc).await;
+						}
+						Err(err) => {
+							warn!(error = %err, "auth revocation failsafe probe failed: store unreachable, connections kept");
+						}
+					}
 					// Rearm rather than fire once: connections established
 					// during the outage must not outlive it either.
 					failsafe = tokio::time::Instant::now() + failsafe_after;
@@ -566,5 +592,135 @@ mod tests {
 		}
 		assert!(!new.cancel.is_cancelled(), "a post-revocation session is spared");
 		assert!(!elsewhere.cancel.is_cancelled(), "another database is untouched");
+	}
+
+	#[tokio::test]
+	async fn remove_user_pushes_revocation_and_closes_peer_node_connection() {
+		use std::sync::atomic::AtomicBool;
+
+		use surrealdb_core::dbs::node::{Node, Timestamp};
+		use surrealdb_datastore::TransactionType;
+		use surrealdb_datastore::key::schema::NodeKey;
+
+		use crate::ntw::Readiness;
+		use crate::ntw::client_ip::ClientIp;
+
+		let test_key = HeaderValue::from_static(
+			"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		);
+		let owner = Session::owner().with_ns("test").with_db("test");
+		let setup_sql = "DEFINE NAMESPACE test; DEFINE DATABASE test; \
+			DEFINE USER victim ON DATABASE PASSWORD 'secret' ROLES OWNER; \
+			DEFINE USER bystander ON DATABASE PASSWORD 'secret' ROLES OWNER;";
+
+		// Node B: real loopback HTTP revocation receiver holding live WebSocket sessions.
+		let ds_b = Datastore::new("memory").await.unwrap();
+		for result in ds_b.execute(setup_sql, &owner, None).await.unwrap() {
+			result.result.expect("node B user setup succeeded");
+		}
+		let rpc_b = Arc::new(RpcState::new(Arc::clone(&ds_b)));
+		let app_b = AppState {
+			client_ip: ClientIp::None,
+			datastore: Arc::clone(&ds_b),
+			metrics_observer: None,
+			readiness: Readiness {
+				ready: Arc::new(AtomicBool::new(true)),
+				max_heartbeat_age: None,
+			},
+		};
+		let key_for_route = test_key.clone();
+		let router = Router::new()
+			.route(
+				PATH,
+				post(
+					move |Extension(app): Extension<AppState>,
+					      State(rpc): State<Arc<RpcState>>,
+					      headers: HeaderMap,
+					      body: Bytes| {
+						let expected = key_for_route.clone();
+						async move { receive_with_key(app, rpc, headers, body, Some(&expected)).await }
+					},
+				),
+			)
+			.layer(Extension(app_b))
+			.with_state(Arc::clone(&rpc_b));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr_b = listener.local_addr().unwrap();
+		let server = tokio::spawn(async move {
+			let _ = axum::serve(listener, router).await;
+		});
+
+		let signin_vars = |user: &'static str| {
+			let mut vars = surrealdb_types::Variables::new();
+			vars.insert("ns", "test");
+			vars.insert("db", "test");
+			vars.insert("user", user);
+			vars.insert("pass", "secret");
+			vars
+		};
+		let mut victim_session = Session::default();
+		surrealdb_core::iam::signin::signin(&ds_b, &mut victim_session, signin_vars("victim"))
+			.await
+			.expect("victim signs in on node B");
+		let mut bystander_session = Session::default();
+		surrealdb_core::iam::signin::signin(
+			&ds_b,
+			&mut bystander_session,
+			signin_vars("bystander"),
+		)
+		.await
+		.expect("bystander signs in on node B");
+		let (victim_ws, mut victim_rx) = connection(&ds_b, &rpc_b, victim_session).await;
+		let (bystander_ws, _bystander_rx) = connection(&ds_b, &rpc_b, bystander_session).await;
+
+		// Node A: registers Node B in its node catalog and executes REMOVE USER.
+		let ds_a = Datastore::new("memory").await.unwrap();
+		for result in ds_a.execute(setup_sql, &owner, None).await.unwrap() {
+			result.result.expect("node A user setup succeeded");
+		}
+		let txn = ds_a.transaction(TransactionType::Write).await.unwrap();
+		txn.set_key(
+			&NodeKey {
+				nd: ds_b.id(),
+			},
+			&Node::new_with_endpoint(
+				ds_b.id(),
+				Timestamp::default(),
+				false,
+				Some(format!("http://{addr_b}")),
+			),
+		)
+		.await
+		.unwrap();
+		txn.commit().await.unwrap();
+
+		let mut signals = ds_a.subscribe_auth_revocations();
+		for result in ds_a.execute("REMOVE USER victim ON DATABASE;", &owner, None).await.unwrap() {
+			result.result.expect("REMOVE USER succeeded on node A");
+		}
+		let facts = match signals.try_recv().expect("node A emits revocation facts") {
+			AuthRevocationSignal::Facts(facts) => facts,
+			other @ (AuthRevocationSignal::Rescan | AuthRevocationSignal::HeartbeatOk) => {
+				panic!("expected Facts signal on node A, got {other:?}")
+			}
+		};
+		forward_to_peers(&ds_a, &test_key, &facts).await;
+
+		server.abort();
+
+		assert!(victim_ws.cancel.is_cancelled(), "peer victim connection must be cancelled");
+		match victim_rx.try_recv().expect("expected a close frame for victim") {
+			Message::Close(Some(frame)) => {
+				assert_eq!(frame.code, close_code::POLICY);
+			}
+			other @ (Message::Text(_)
+			| Message::Binary(_)
+			| Message::Ping(_)
+			| Message::Pong(_)
+			| Message::Close(None)) => {
+				panic!("expected a policy close frame for victim, got {other:?}")
+			}
+		}
+		assert!(!bystander_ws.cancel.is_cancelled(), "peer bystander connection must remain open");
 	}
 }

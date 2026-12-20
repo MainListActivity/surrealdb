@@ -1022,6 +1022,17 @@ impl WriteFence {
 		self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
 	}
 
+	/// Whether the fence is armed and its newest heartbeat is older than its window: the node's
+	/// storage is then unreachable or too slow to keep its liveness, and write commits are
+	/// refused. An unarmed fence — no heartbeat recorded yet — reports no lapse, so a datastore
+	/// that never heartbeats does not look lapsed.
+	pub fn lapsed(&self) -> bool {
+		match *self.state.lock() {
+			None => false,
+			Some(state) => state.beat.elapsed() >= state.stale_after,
+		}
+	}
+
 	/// Whether a write transaction that opened at `opened` may commit now: the fence is open, and
 	/// unarmed or with a recent last heartbeat and the transaction opened after the last lapse
 	/// ended.
@@ -2588,11 +2599,14 @@ mod tests {
 		use web_time::Instant;
 		let fence = WriteFence::default();
 		assert!(fence.admits(None), "an unarmed fence admits every write");
+		assert!(!fence.lapsed(), "an unarmed fence reports no lapse");
 		let before = Instant::now();
 		fence.heartbeat(Instant::now(), Duration::from_millis(50));
 		assert!(fence.admits(Some(before)), "a recent heartbeat admits every write");
+		assert!(!fence.lapsed(), "a recent heartbeat holds the lapse off");
 		std::thread::sleep(Duration::from_millis(80));
 		assert!(!fence.admits(Some(Instant::now())), "a lapsed heartbeat refuses every write");
+		assert!(fence.lapsed(), "a heartbeat older than its window lapses the fence");
 		fence.heartbeat(Instant::now(), Duration::from_secs(10));
 		assert!(!fence.admits(Some(before)), "a write opened before the lapse ended is refused");
 		assert!(fence.admits(Some(Instant::now())), "a write opened after it commits");
