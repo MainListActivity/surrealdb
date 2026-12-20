@@ -131,13 +131,14 @@ jobs:
           mkdir -p "$OUT"
           trivy image --download-db-only >"$OUT/trivy-db.log" 2>&1
           BASE_IMAGE="$(grep -E '^FROM .+ AS prod-ci$' docker/Dockerfile | awk '{print $2}' | head -1)"
+          BASE_IMAGE_SKOPEO="$(printf '%s' "$BASE_IMAGE" | sed -E 's/:[^/@]+@/@/')"
           [ -n "$BASE_IMAGE" ] || { echo "Failed to parse prod-ci base image from docker/Dockerfile" >&2; exit 1; }
           echo "PROD_BASE_IMAGE=$BASE_IMAGE" | tee "$OUT/base-image.txt"
 
           total=0
           for arch in amd64 arm64; do
             btar="$RUNNER_TEMP/base-${arch}.docker.tar"
-            skopeo copy --override-os linux --override-arch "$arch" "docker://${BASE_IMAGE}" "docker-archive:${btar}:prod-base:${arch}" >>"$OUT/trivy-early.log" 2>&1
+            skopeo copy --override-os linux --override-arch "$arch" "docker://${BASE_IMAGE_SKOPEO}" "docker-archive:${btar}:prod-base:${arch}" >>"$OUT/trivy-early.log" 2>&1
             trivy image --skip-db-update --input "$btar" --format json --severity HIGH,CRITICAL --ignore-unfixed \
               --output "$OUT/base-${arch}.json" >>"$OUT/trivy-early.log" 2>&1
             c="$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length' "$OUT/base-${arch}.json")"
@@ -308,9 +309,10 @@ jobs:
           done
 
           # 5. Scan bare prod-ci base image (amd64 + arm64) and tzdata image with --skip-db-update.
+          BASE_IMAGE_SKOPEO="$(printf '%s' "$BASE_IMAGE" | sed -E 's/:[^/@]+@/@/')"
           for arch in amd64 arm64; do
             btar="$RUNNER_TEMP/base-${arch}.docker.tar"
-            skopeo copy --override-os linux --override-arch "$arch" "docker://${BASE_IMAGE}" "docker-archive:${btar}:prod-base:${arch}" >>"$REP/scan.log" 2>&1
+            skopeo copy --override-os linux --override-arch "$arch" "docker://${BASE_IMAGE_SKOPEO}" "docker-archive:${btar}:prod-base:${arch}" >>"$REP/scan.log" 2>&1
             trivy image --skip-db-update --input "$btar" --format json --severity HIGH,CRITICAL --ignore-unfixed \
               --output "$REP/base-${arch}.json" >>"$REP/scan.log" 2>&1
           done
