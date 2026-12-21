@@ -1,0 +1,59 @@
+name: TiKV buffer boundary unit tests
+
+on:
+  push:
+    branches:
+      - test/tikv-buffer-range-unit-20261221
+
+permissions:
+  contents: read
+
+jobs:
+  buffer-unit-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare isolated client unit test build
+        run: |
+          cp -a vendor/surrealdb-tikv-client "$RUNNER_TEMP/buffer-client"
+          cargo +stable --version
+      - name: Verify predicate tests detect the old unconditional decision
+        run: |
+          set -euo pipefail
+          client="$RUNNER_TEMP/buffer-client"
+          source="$client/src/transaction/buffer.rs"
+          saved="$RUNNER_TEMP/buffer-fixed.rs"
+          cp "$source" "$saved"
+          trap 'cp "$saved" "$source"' EXIT
+          python3 - "$source" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          signature = 'fn scan_range_is_empty(range: &BoundRange) -> bool {'
+          begin = text.index(signature)
+          end = text.index('\n}\n\nimpl Buffer {', begin) + len('\n}')
+          path.write_text(text[:begin] + signature + '\n    let _ = range;\n    false\n}' + text[end:])
+          PY
+          log="$RUNNER_TEMP/predicate-negative-control.log"
+          if cargo +stable test --manifest-path "$client/Cargo.toml" --lib --no-default-features range_validation -- --test-threads=1 >"$log" 2>&1; then
+            cat "$log"
+            echo 'The negative control unexpectedly passed.'
+            exit 1
+          fi
+          tail -n 65 "$log"
+          grep -E 'range_validation_rejects_empty_bounds \.\.\. FAILED$' "$log"
+          grep -E 'range_validation_rejects_reversed_bounds \.\.\. FAILED$' "$log"
+      - name: Run all buffer unit tests with real source
+        run: |
+          set -euo pipefail
+          client="$RUNNER_TEMP/buffer-client"
+          cmp "$client/src/transaction/buffer.rs" vendor/surrealdb-tikv-client/src/transaction/buffer.rs
+          cargo +stable test --manifest-path "$client/Cargo.toml" --lib --no-default-features transaction::buffer::tests -- --test-threads=1
+          rustfmt +stable --check --edition 2021 "$client/src/transaction/buffer.rs"
