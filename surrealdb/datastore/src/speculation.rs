@@ -28,6 +28,7 @@ use surrealdb_kvs::api::{
 	BoxFut, GetMultiResult, KeySpan, KeyValSpan, KeyVisitor, KeysBatch, KeysResult, ScanChunkStats,
 	ScanCursorKeys, ScanCursorVals, ScanResult, Transactable, ValVisitor, ValsBatch,
 };
+use surrealdb_kvs::range_guard::RangeGuard;
 use surrealdb_kvs::snapshot::ViewCapabilities;
 use surrealdb_kvs::timestamp::{BoxTimeStamp, BoxTimeStampImpl};
 use surrealdb_kvs::{
@@ -147,6 +148,9 @@ impl Overlay {
 	/// Whether anything the overlay holds falls inside `rng`.
 	pub(crate) fn touches(&self, rng: &KeyRange<'_>) -> bool {
 		if rng.is_empty() {
+			static HITS: std::sync::LazyLock<RangeGuard> =
+				std::sync::LazyLock::new(Default::default);
+			HITS.hit("overlay.touches", "speculation");
 			return false;
 		}
 		let (start, end) = (rng.start.as_slice(), rng.end.as_slice());
@@ -167,6 +171,9 @@ impl Overlay {
 
 	pub(crate) fn clear(&mut self, rng: &KeyRange<'_>) {
 		if rng.is_empty() {
+			static HITS: std::sync::LazyLock<RangeGuard> =
+				std::sync::LazyLock::new(Default::default);
+			HITS.hit("overlay.clear", "speculation");
 			return;
 		}
 		let (start, end) = (rng.start.as_slice().to_vec(), rng.end.as_slice().to_vec());
@@ -190,6 +197,9 @@ impl Overlay {
 		stored: Vec<(Vec<u8>, Vec<u8>)>,
 	) -> Vec<(Vec<u8>, Vec<u8>)> {
 		if rng.is_empty() {
+			static HITS: std::sync::LazyLock<RangeGuard> =
+				std::sync::LazyLock::new(Default::default);
+			HITS.hit("overlay.merge", "speculation");
 			return Vec::new();
 		}
 		let (start, end) = (rng.start.as_slice(), rng.end.as_slice());

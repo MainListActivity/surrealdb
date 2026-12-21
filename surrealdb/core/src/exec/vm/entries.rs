@@ -70,6 +70,8 @@ const MIN_ENTRY_READ: u32 = 32;
 /// The entries of one index range not yet read, in key order along a
 /// direction.
 pub(super) struct EntryScan {
+	#[cfg(feature = "kv-tikv")]
+	resumed: bool,
 	range: RawRange,
 	direction: Direction,
 	point_filter: Option<Arc<SpatialPointFilter>>,
@@ -85,6 +87,8 @@ impl EntryScan {
 		direction: Direction,
 	) -> FlowResult<Self> {
 		Ok(Self {
+			#[cfg(feature = "kv-tikv")]
+			resumed: false,
 			range: entry_range(ctx, index, access)?,
 			direction,
 			point_filter: access.point_filter().cloned(),
@@ -117,7 +121,19 @@ impl EntryScan {
 		let mut most =
 			super::fuel::batch(wanted.clamp(MIN_ENTRY_READ, INDEX_BATCH_SIZE).min(paged));
 		loop {
-			let entries = services.read_range(&mut self.range, self.direction, most).await?;
+			let read = services.read_range(&mut self.range, self.direction, most);
+			#[cfg(feature = "kv-tikv")]
+			let read = {
+				use surrealdb_kvs_tikv::ScanPath;
+				let path = if self.resumed {
+					ScanPath::Continuation
+				} else {
+					ScanPath::IndexScan
+				};
+				self.resumed = true;
+				path.scope(read)
+			};
+			let entries = read.await?;
 			super::fuel::tick(ctx, super::fuel::units(entries.len())).await?;
 			if entries.is_empty() {
 				return Ok(Vec::new());
