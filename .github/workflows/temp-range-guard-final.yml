@@ -1,0 +1,121 @@
+name: Verify finalized range guards
+
+on:
+  push:
+    branches:
+      - test/tikv-range-guard-final-20261221
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: 2
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  guard-predicates:
+    name: Pure guard red and green
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 8
+      - name: Run only pure guard decisions against the baseline and the fix
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, os, re, subprocess
+
+          baseline = 'f8110cd6c5fcfe81d660ecc6137da8c0c9c4b904'
+          overlay = 'surrealdb/datastore/src/speculation.rs'
+          reclaim = 'surrealdb/core/src/kvs/ds.rs'
+          types = str(Path('surrealdb/kvs/src/types.rs').resolve())
+          temp = Path(os.environ['RUNNER_TEMP'])
+
+          def guard(source, method):
+              begin = re.search(r'\bfn ' + re.escape(method) + r'(?=[(<])', source).start()
+              end = source.index('\n\t}', begin)
+              body = source[begin:end]
+              match = re.search(r'\n\t\tif ([^\n]+) \{\n\t\t\treturn\b', body)
+              return match.group(1) if match else 'false'
+
+          for mode in ['baseline', 'fixed']:
+              def source(path):
+                  if mode == 'baseline':
+                      return subprocess.check_output(['git', 'show', f'{baseline}:{path}'], text=True)
+                  return Path(path).read_text()
+
+              ov, rc = source(overlay), source(reclaim)
+              out = 'mod types { include!(' + json.dumps(types) + '); }\n'
+              out += 'use types::{Key, KeyRange};\nuse std::collections::BTreeMap;\n'
+              for op in ['touches', 'clear', 'merge']:
+                  expr = guard(ov, op)
+                  out += f'fn decide_{op}(rng: &KeyRange<\'_>) -> bool {{ let _ = rng; {expr} }}\n'
+                  out += f'''#[test] fn guard_{op}() {{
+                      let populated = BTreeMap::from([(b"m".to_vec(), 1)]);
+                      assert!(!populated.is_empty());
+                      let rng = KeyRange::from(Key::from(b"n".to_vec())..Key::from(b"b".to_vec()));
+                      assert!(decide_{op}(&rng));
+                  }}\n'''
+              out += 'fn decide_prune(sightings: &BTreeMap<Vec<u8>, u64>, after: Option<&[u8]>, through: Option<&[u8]>) -> bool { let _ = (sightings, after, through); ' + guard(rc, 'prune_reclaim_sightings') + ' }\n'
+              out += '''#[test] fn guard_prune() {
+                  let sightings = BTreeMap::from([(b"m".to_vec(), 1)]);
+                  assert!(decide_prune(&sightings, Some(b"n"), Some(b"b")));
+              }\n'''
+              (temp / f'guards-{mode}.rs').write_text(out)
+          PY
+          for mode in baseline fixed; do
+            rustc +stable --edition 2024 --test --crate-name range_guards "$RUNNER_TEMP/guards-$mode.rs" -o "$RUNNER_TEMP/guards-$mode"
+          done
+          if "$RUNNER_TEMP/guards-baseline" --test-threads=1 >"$RUNNER_TEMP/guards-baseline.log" 2>&1; then
+            echo 'Baseline unexpectedly matched the guarded decisions.'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/guards-baseline.log"
+          for name in touches clear merge prune; do
+            grep -E "^test guard_$name .* FAILED$" "$RUNNER_TEMP/guards-baseline.log"
+          done
+          "$RUNNER_TEMP/guards-fixed" --test-threads=1
+      - name: Exercise the exact fixed reclaim function with its unit fixtures
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          source = Path('surrealdb/core/src/kvs/ds.rs').read_text()
+          start = source.index('\tfn prune_reclaim_sightings<V>(')
+          end = source.index('\n\t}', start) + len('\n\t}')
+          tests = source.index('\t#[test]\n\tfn range_guard_prune_preserves_sightings_for_nonpositive_span(')
+          tail = source.index('\n\n\t/// Work a test runs', tests)
+          result = 'use std::collections::BTreeMap;\nuse std::ops::Bound;\nstruct Datastore;\nimpl Datastore {\n' + source[start:end] + '\n}\n' + source[tests:tail] + '\n'
+          (Path(os.environ['RUNNER_TEMP']) / 'reclaim_guard.rs').write_text(result)
+          PY
+          rustc +stable --edition 2024 --test "$RUNNER_TEMP/reclaim_guard.rs" -o "$RUNNER_TEMP/reclaim-guard"
+          "$RUNNER_TEMP/reclaim-guard" --test-threads=1
+
+  core:
+    name: Reclaim sightings unit tests and formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check formatting for changed core and datastore sources
+        run: |
+          set -euo pipefail
+          toolchain="$(cat rust-toolchain.nightly)"
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt
+          rustfmt "+$toolchain" --check --edition 2024 surrealdb/core/src/kvs/ds.rs surrealdb/datastore/src/speculation.rs
+      - name: Test the actual reclaim helper without a datastore
+        run: |
+          set -euo pipefail
+          cargo +stable test --locked --no-default-features --features kv-mem -p surrealdb-core --lib range_guard_prune -- --test-threads=1 | tee "$RUNNER_TEMP/reclaim.log"
+          grep -F 'range_guard_prune_preserves_sightings_for_nonpositive_span ... ok' "$RUNNER_TEMP/reclaim.log"
+          grep -F 'range_guard_prune_removes_only_unseen_sightings_in_the_span ... ok' "$RUNNER_TEMP/reclaim.log"
