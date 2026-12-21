@@ -13514,7 +13514,6 @@ pub(crate) mod test {
 		inject_non_retryable_errors, inject_panic, inject_retryable_conflict,
 		inject_retryable_conflicts, retryable_conflict_count,
 	};
-
 	use crate::types::{PublicValue, PublicVariables};
 
 	#[test]
@@ -13522,7 +13521,12 @@ pub(crate) mod test {
 		let before = BTreeMap::from([(b"m".to_vec(), 1), (b"z".to_vec(), 2)]);
 		for (after, through) in [(b"n", b"b"), (b"m", b"m")] {
 			let mut sightings = before.clone();
-			Datastore::prune_reclaim_sightings::<()>(&mut sightings, Some(after), Some(through), &[]);
+			Datastore::prune_reclaim_sightings::<()>(
+				&mut sightings,
+				Some(after),
+				Some(through),
+				&[],
+			);
 			assert_eq!(sightings, before);
 		}
 	}
