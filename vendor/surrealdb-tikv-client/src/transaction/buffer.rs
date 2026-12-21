@@ -4,6 +4,8 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::future::Future;
+use std::ops::Bound;
+use std::ops::RangeBounds;
 
 use crate::proto::kvrpcpb;
 use crate::BoundRange;
@@ -19,6 +21,21 @@ pub struct Buffer {
     primary_key: Option<Key>,
     entry_map: BTreeMap<Key, BufferEntry>,
     is_pessimistic: bool,
+}
+
+// Use the effective bounds so the existing unbounded upper key convention is preserved.
+fn scan_range_is_empty(range: &BoundRange) -> bool {
+    use Bound::{Excluded, Included, Unbounded};
+
+    match (range.start_bound(), range.end_bound()) {
+        (Unbounded, _) | (_, Unbounded) => false,
+        (Included(start), Included(end)) => start > end,
+        (Included(start), Excluded(end)) | (Excluded(start), Included(end)) => start >= end,
+        (Excluded(start), Excluded(end)) => {
+            // Extending a key by a zero byte gives its immediate successor.
+            start >= end || end.0.strip_suffix(&[0]) == Some(start.0.as_slice())
+        }
+    }
 }
 
 impl Buffer {
@@ -125,6 +142,10 @@ impl Buffer {
         F: FnOnce(BoundRange, u32) -> Fut,
         Fut: Future<Output = Result<Vec<KvPair>>>,
     {
+        if scan_range_is_empty(&range) {
+            return Ok(Vec::new().into_iter().take(limit as usize));
+        }
+
         // read from local buffer
         let mutation_range = self.entry_map.range(range.clone());
 
@@ -410,6 +431,113 @@ mod tests {
 
     use super::*;
     use crate::internal_err;
+
+    #[test]
+    fn range_validation_rejects_empty_bounds() {
+        use Bound::{Excluded, Included};
+
+        let key = Key::from(b"b".to_vec());
+        for (start, end) in [
+            (Included(key.clone()), Excluded(key.clone())),
+            (Excluded(key.clone()), Included(key.clone())),
+            (Excluded(key.clone()), Excluded(key.clone())),
+            (Excluded(key.clone()), Excluded(key.clone().next_key())),
+        ] {
+            assert!(scan_range_is_empty(&BoundRange::new(start, end)));
+        }
+    }
+
+    #[test]
+    fn range_validation_rejects_reversed_bounds() {
+        use Bound::{Excluded, Included};
+
+        let lower = Key::from(b"b".to_vec());
+        let upper = Key::from(b"d".to_vec());
+        for (start, end) in [
+            (Included(upper.clone()), Included(lower.clone())),
+            (Included(upper.clone()), Excluded(lower.clone())),
+            (Excluded(upper.clone()), Included(lower.clone())),
+            (Excluded(upper), Excluded(lower)),
+        ] {
+            assert!(scan_range_is_empty(&BoundRange::new(start, end)));
+        }
+    }
+
+    #[test]
+    fn range_validation_preserves_valid_bounds() {
+        let key = Key::from(b"b".to_vec());
+        for range in [
+            (key.clone()..=key.clone()).into(),
+            (..key.clone()).into(),
+            (key.clone()..).into(),
+            (key.clone()..Key::EMPTY).into(),
+            (..).into(),
+        ] {
+            assert!(!scan_range_is_empty(&range));
+        }
+    }
+
+    #[test]
+    fn empty_scans_do_not_fetch_in_either_direction() {
+        let key = Key::from(b"b".to_vec());
+        let mut buffer = Buffer::new(false);
+        buffer.put(key.clone(), b"value".to_vec());
+
+        for reverse in [false, true] {
+            let mut fetches = 0;
+            let rows = block_on(buffer.scan_and_fetch(
+                (key.clone()..key.clone()).into(),
+                1,
+                true,
+                reverse,
+                |_, _| {
+                    fetches += 1;
+                    ready(Ok(Vec::new()))
+                },
+            ))
+            .unwrap()
+            .collect::<Vec<_>>();
+            assert!(rows.is_empty());
+            assert_eq!(fetches, 0);
+        }
+    }
+
+    #[test]
+    fn ordered_scans_still_merge_buffered_entries() {
+        let a = Key::from(b"a".to_vec());
+        let b = Key::from(b"b".to_vec());
+        let c = Key::from(b"c".to_vec());
+        let mut buffer = Buffer::new(false);
+        buffer.put(a.clone(), b"local".to_vec());
+        buffer.delete(b.clone());
+
+        for reverse in [false, true] {
+            let rows = block_on(buffer.scan_and_fetch(
+                (a.clone()..=c.clone()).into(),
+                2,
+                false,
+                reverse,
+                |_, limit| {
+                    assert_eq!(limit, 3);
+                    ready(Ok(vec![
+                        KvPair(a.clone(), b"remote".to_vec()),
+                        KvPair(b.clone(), b"remote".to_vec()),
+                        KvPair(c.clone(), b"remote".to_vec()),
+                    ]))
+                },
+            ))
+            .unwrap()
+            .collect::<Vec<_>>();
+            let mut expected = vec![
+                KvPair(a.clone(), b"local".to_vec()),
+                KvPair(c.clone(), b"remote".to_vec()),
+            ];
+            if reverse {
+                expected.reverse();
+            }
+            assert_eq!(rows, expected);
+        }
+    }
 
     #[test]
     fn set_and_get_from_buffer() {
