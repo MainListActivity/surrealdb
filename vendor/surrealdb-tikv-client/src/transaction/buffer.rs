@@ -503,6 +503,31 @@ mod tests {
     }
 
     #[test]
+    fn range_guard_buffer_skips_reversed_span_with_buffered_entries() {
+        let mut buffer = Buffer::new(false);
+        buffer.put(Key::from(b"m".to_vec()), b"held".to_vec());
+        let a = Key::from(b"b".to_vec());
+        let z = Key::from(b"n".to_vec());
+        for reverse in [false, true] {
+            let mut fetches = 0;
+            let rows = block_on(buffer.scan_and_fetch(
+                (z.clone()..a.clone()).into(),
+                1,
+                false,
+                reverse,
+                |_, _| {
+                    fetches += 1;
+                    ready(Ok(Vec::new()))
+                },
+            ))
+            .unwrap()
+            .collect::<Vec<_>>();
+            assert!(rows.is_empty());
+            assert_eq!(fetches, 0);
+        }
+    }
+
+    #[test]
     fn ordered_scans_still_merge_buffered_entries() {
         let a = Key::from(b"a".to_vec());
         let b = Key::from(b"b".to_vec());

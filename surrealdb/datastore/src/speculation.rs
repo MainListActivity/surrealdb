@@ -146,6 +146,9 @@ impl Overlay {
 
 	/// Whether anything the overlay holds falls inside `rng`.
 	pub(crate) fn touches(&self, rng: &KeyRange<'_>) -> bool {
+		if rng.is_empty() {
+			return false;
+		}
 		let (start, end) = (rng.start.as_slice(), rng.end.as_slice());
 		self.writes
 			.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
@@ -163,6 +166,9 @@ impl Overlay {
 	}
 
 	pub(crate) fn clear(&mut self, rng: &KeyRange<'_>) {
+		if rng.is_empty() {
+			return;
+		}
 		let (start, end) = (rng.start.as_slice().to_vec(), rng.end.as_slice().to_vec());
 		let held: Vec<Vec<u8>> = self
 			.writes
@@ -183,6 +189,9 @@ impl Overlay {
 		rng: &KeyRange<'_>,
 		stored: Vec<(Vec<u8>, Vec<u8>)>,
 	) -> Vec<(Vec<u8>, Vec<u8>)> {
+		if rng.is_empty() {
+			return Vec::new();
+		}
 		let (start, end) = (rng.start.as_slice(), rng.end.as_slice());
 		let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = stored
 			.into_iter()
@@ -622,6 +631,39 @@ mod tests {
 		KeyRange {
 			start: key(start),
 			end: key(end),
+		}
+	}
+
+	fn populated_overlay() -> Overlay {
+		let mut overlay = Overlay::default();
+		overlay.clear(&range(b"a", b"z"));
+		overlay.set(&key(b"m"), b"held".to_vec());
+		overlay
+	}
+
+	#[test]
+	fn range_guard_touches_rejects_nonpositive_span() {
+		let overlay = populated_overlay();
+		assert!(overlay.touches(&range(b"a", b"z")));
+		assert!(!overlay.touches(&range(b"n", b"b")));
+		assert!(!overlay.touches(&range(b"m", b"m")));
+	}
+
+	#[test]
+	fn range_guard_clear_preserves_overlay_for_nonpositive_span() {
+		let mut overlay = populated_overlay();
+		let before = overlay.clone();
+		overlay.clear(&range(b"n", b"b"));
+		overlay.clear(&range(b"m", b"m"));
+		assert!(overlay.writes_as(&before));
+	}
+
+	#[test]
+	fn range_guard_merge_returns_empty_for_nonpositive_span() {
+		let overlay = populated_overlay();
+		for rng in [range(b"n", b"b"), range(b"m", b"m")] {
+			let stored = vec![(b"m".to_vec(), b"stored".to_vec())];
+			assert!(overlay.merge(&rng, stored).is_empty());
 		}
 	}
 
