@@ -26,6 +26,26 @@ use crate::key::RawRange;
 use crate::kvs::Direction;
 use crate::val::RecordId;
 
+// Keep the path on the read future, including index counts that request keys only.
+#[cfg(feature = "kv-tikv")]
+fn index_read<F: std::future::Future>(
+	resumed: bool,
+	read: F,
+) -> impl std::future::Future<Output = F::Output> {
+	use surrealdb_kvs_tikv::ScanPath;
+	let path = if resumed {
+		ScanPath::Continuation
+	} else {
+		ScanPath::IndexScan
+	};
+	path.scope(read)
+}
+
+#[cfg(not(feature = "kv-tikv"))]
+fn index_read<F>(_: bool, read: F) -> F {
+	read
+}
+
 /// The key range B-tree index `index` holds the entries of `access` in,
 /// from the bounds kernel. Fails when `access` is not one a B-tree index
 /// answers.
@@ -70,6 +90,8 @@ const MIN_ENTRY_READ: u32 = 32;
 /// The entries of one index range not yet read, in key order along a
 /// direction.
 pub(super) struct EntryScan {
+	#[cfg(feature = "kv-tikv")]
+	resumed: bool,
 	range: RawRange,
 	direction: Direction,
 	point_filter: Option<Arc<SpatialPointFilter>>,
@@ -85,6 +107,8 @@ impl EntryScan {
 		direction: Direction,
 	) -> FlowResult<Self> {
 		Ok(Self {
+			#[cfg(feature = "kv-tikv")]
+			resumed: false,
 			range: entry_range(ctx, index, access)?,
 			direction,
 			point_filter: access.point_filter().cloned(),
@@ -117,7 +141,10 @@ impl EntryScan {
 		let mut most =
 			super::fuel::batch(wanted.clamp(MIN_ENTRY_READ, INDEX_BATCH_SIZE).min(paged));
 		loop {
-			let entries = services.read_range(&mut self.range, self.direction, most).await?;
+			let read = services.read_range(&mut self.range, self.direction, most);
+			#[cfg(feature = "kv-tikv")]
+			let read = index_read(std::mem::replace(&mut self.resumed, true), read);
+			let entries = read.await?;
 			super::fuel::tick(ctx, super::fuel::units(entries.len())).await?;
 			if entries.is_empty() {
 				return Ok(Vec::new());
@@ -171,18 +198,24 @@ pub(super) async fn count(
 	let mut range = entry_range(ctx, index, access)?;
 	let Some(at_most) = at_most else {
 		let most = super::fuel::batch(INDEX_BATCH_SIZE);
-		let first = services.read_range_keys(&mut range, Direction::Forward, most).await?.len();
+		let first =
+			index_read(false, services.read_range_keys(&mut range, Direction::Forward, most))
+				.await?
+				.len();
 		super::fuel::tick(ctx, super::fuel::units(first)).await?;
 		if first < most as usize {
 			return Ok(first);
 		}
-		return Ok(first + services.count_keys(range, None).await?);
+		return Ok(first + index_read(true, services.count_keys(range, None)).await?);
 	};
 	let mut counted = 0;
 	while counted < at_most {
 		let left = u32::try_from(at_most - counted).unwrap_or(u32::MAX);
 		let most = super::fuel::batch(INDEX_BATCH_SIZE).min(left);
-		let read = services.read_range_keys(&mut range, Direction::Forward, most).await?.len();
+		let read =
+			index_read(counted > 0, services.read_range_keys(&mut range, Direction::Forward, most))
+				.await?
+				.len();
 		super::fuel::tick(ctx, super::fuel::units(read)).await?;
 		counted += read;
 		if read < most as usize {

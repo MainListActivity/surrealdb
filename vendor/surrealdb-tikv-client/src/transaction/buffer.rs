@@ -143,6 +143,7 @@ impl Buffer {
         Fut: Future<Output = Result<Vec<KvPair>>>,
     {
         if scan_range_is_empty(&range) {
+            super::scan_path::guarded();
             return Ok(Vec::new().into_iter().take(limit as usize));
         }
 
