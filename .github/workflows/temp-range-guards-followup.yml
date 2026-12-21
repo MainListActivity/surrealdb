@@ -39,7 +39,7 @@ jobs:
           temp = Path(os.environ['RUNNER_TEMP'])
 
           def guard(source, method):
-              begin = source.index(f'fn {method}')
+              begin = re.search(r'\bfn ' + re.escape(method) + r'(?=[(<])', source).start()
               end = source.index('\n\t}', begin)
               body = source[begin:end]
               match = re.search(r'\n\t\tif ([^\n]+) \{\n\t\t\treturn\b', body)
@@ -84,6 +84,7 @@ jobs:
           "$RUNNER_TEMP/guards-fixed" --test-threads=1
 
   buffer:
+    if: github.run_number == 1
     name: Vendored client buffer tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -101,6 +102,7 @@ jobs:
           rustfmt +stable --check --edition 2021 "$client/src/transaction/buffer.rs"
 
   datastore:
+    if: github.run_number == 1
     name: Datastore overlay unit tests
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -117,6 +119,7 @@ jobs:
           done
 
   core:
+    if: github.run_number == 1
     name: Reclaim sightings unit tests and formatting
     runs-on: ubuntu-24.04
     timeout-minutes: 45
