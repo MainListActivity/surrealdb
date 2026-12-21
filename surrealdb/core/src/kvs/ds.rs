@@ -8040,7 +8040,12 @@ impl Datastore {
 				let Some((last, _)) = items.last().cloned() else {
 					// The window has run off the end of the queue: everything queued
 					// has been walked, and nothing past the scan's position is held.
-					dbs.prune_reclaim_sightings(walked_after.as_deref(), None, &items);
+					Self::prune_reclaim_sightings(
+						&mut dbs.reclaim_sightings.lock(),
+						walked_after.as_deref(),
+						None,
+						&items,
+					);
 					break;
 				};
 				count_iteration += 1;
@@ -8050,7 +8055,12 @@ impl Datastore {
 				// way nothing past it was sighted live.
 				let exhausted = items.len() < RECLAIM_BATCH_SIZE as usize || last >= end;
 				let through = (!exhausted).then_some(last.as_slice());
-				dbs.prune_reclaim_sightings(walked_after.as_deref(), through, &items);
+				Self::prune_reclaim_sightings(
+					&mut dbs.reclaim_sightings.lock(),
+					walked_after.as_deref(),
+					through,
+					&items,
+				);
 				// Current wall-clock time (unix millis), used to age each entry
 				// against `grace` and to stamp first observations.
 				let now_ms = dbs.wall_clock_ms();
@@ -8596,13 +8606,12 @@ impl Datastore {
 	/// order, does not hold: entries claimed or retired since they were sighted,
 	/// whose keys are never queued again. `None` leaves that side unbounded.
 	fn prune_reclaim_sightings<V>(
-		&self,
+		sightings: &mut BTreeMap<Vec<u8>, u64>,
 		after: Option<&[u8]>,
 		through: Option<&[u8]>,
 		held: &[(Vec<u8>, V)],
 	) {
-		let mut sightings = self.reclaim_sightings.lock();
-		if sightings.is_empty() {
+		if sightings.is_empty() || matches!((after, through), (Some(a), Some(b)) if a >= b) {
 			return;
 		}
 		let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
@@ -13506,6 +13515,38 @@ pub(crate) mod test {
 		inject_retryable_conflicts, retryable_conflict_count,
 	};
 	use crate::types::{PublicValue, PublicVariables};
+
+	#[test]
+	fn range_guard_prune_preserves_sightings_for_nonpositive_span() {
+		let before = BTreeMap::from([(b"m".to_vec(), 1), (b"z".to_vec(), 2)]);
+		for (after, through) in [(b"n", b"b"), (b"m", b"m")] {
+			let mut sightings = before.clone();
+			Datastore::prune_reclaim_sightings::<()>(
+				&mut sightings,
+				Some(after),
+				Some(through),
+				&[],
+			);
+			assert_eq!(sightings, before);
+		}
+	}
+
+	#[test]
+	fn range_guard_prune_removes_only_unseen_sightings_in_the_span() {
+		let mut sightings = BTreeMap::from([
+			(b"a".to_vec(), 1),
+			(b"b".to_vec(), 2),
+			(b"c".to_vec(), 3),
+			(b"d".to_vec(), 4),
+			(b"e".to_vec(), 5),
+		]);
+		let held = [(b"c".to_vec(), ())];
+		Datastore::prune_reclaim_sightings(&mut sightings, Some(b"b"), Some(b"d"), &held);
+		assert_eq!(
+			sightings.into_keys().collect::<Vec<_>>(),
+			[b"a", b"b", b"c", b"e"].map(|key| key.to_vec())
+		);
+	}
 
 	/// Work a test runs at a stage of a compaction pass's batch.
 	type CompactionBatchHook =
