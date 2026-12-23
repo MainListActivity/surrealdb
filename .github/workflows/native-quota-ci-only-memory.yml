@@ -26,19 +26,27 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           sudo rm -rf /usr/share/swift /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/powershell || true
           df -h /
-      - uses: ./.github/actions/build-linux
-        with:
-          arch: x86_64-unknown-linux-gnu
-          platform: amd64
-          # name=ci 且 upload=false 才不会额外加入 Cargo default features。
-          name: ci
-          upload: "false"
-          release: "true"
-          profile: release-thin
-          version-override: ${{ env.BUILD_VERSION }}
-          build-metadata: ${{ env.BUILD_METADATA }}
-          git-sha: ${{ env.SOURCE_SHA }}
-          extra-features: ${{ env.FEATURES }}
+      - name: Build binary in the same builder container as the production fork
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 与 native-quota-v4-manual-pack 的 Build CLI 相同，仅 FEATURES 多 storage-mem。
+          test "$(jq -er '.fork_release' compatibility/native-quota-v1.json)" = "$BUILD_VERSION"
+          docker build --target builder --file docker/Dockerfile --tag surreal-ci-only-builder .
+          docker run --rm \
+            -v "$PWD:/surrealdb" \
+            -e CARGO_INCREMENTAL=0 \
+            -e CARGO_NET_RETRY=10 \
+            -e SURREAL_BUILD_VERSION="$BUILD_VERSION" \
+            -e SURREAL_BUILD_METADATA="$BUILD_METADATA" \
+            -e SURREAL_BUILD_GIT_SHA="$SOURCE_SHA" \
+            surreal-ci-only-builder \
+            --locked --profile release-thin --target x86_64-unknown-linux-gnu \
+            --no-default-features --features "$FEATURES"
+          sudo chown "$(id -u):$(id -g)" target/x86_64-unknown-linux-gnu/release-thin/surreal
+          cp target/x86_64-unknown-linux-gnu/release-thin/surreal surreal
+          chmod +x surreal
+          tar -zcf surreal-ci.linux-amd64.tgz surreal
       - name: Package CI-only evidence
         shell: bash
         run: |
@@ -48,6 +56,10 @@ jobs:
           cp surreal-ci.linux-amd64.tgz "ci-only-output/$ASSET"
           binary_sha="$(sha256sum surreal | cut -d' ' -f1)"
           test "$(tar -xOzf "ci-only-output/$ASSET" surreal | sha256sum | cut -d' ' -f1)" = "$binary_sha"
+          # 内存引擎必须真能启动，否则这个产物没有意义。
+          ./surreal start --no-banner --log none --user root --pass ci-only-not-a-secret --bind 127.0.0.1:18999 memory & pid=$!
+          for i in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:18999/health && break; [ "$i" != 20 ] || { echo "memory engine not ready"; exit 1; }; sleep 0.5; done
+          kill -TERM "$pid"; wait "$pid"
           version="$(./surreal version)"
           case "$version" in
             "$BUILD_VERSION+$BUILD_METADATA for linux on x86_64"|"$BUILD_VERSION+$BUILD_METADATA for linux on amd64") ;;
