@@ -8,7 +8,7 @@ env:
   SOURCE_SHA: 261ce7d03b9dc134eecdd0eaf6b8d7508f5afcdc
   BUILD_VERSION: 4.0.1-native-quota.5
   BUILD_METADATA: sha.261ce7d03b9d
-  FEATURES: allocator,jwks,cjk,storage-rocksdb,storage-tikv,storage-mem
+  FEATURES: allocator,jwks,cjk,storage-rocksdb,storage-tikv,storage-mem,cli
   ASSET: surreal-native-quota-ci-only-memory.linux-amd64.tgz
 jobs:
   build-ci-only:
@@ -30,7 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 与 native-quota-v4-manual-pack 的 Build CLI 相同，仅 FEATURES 多 storage-mem。
+          # 与 native-quota-v4-manual-pack 的 Build CLI 相同，仅 FEATURES 多 storage-mem 与 cli。
           test "$(jq -er '.fork_release' compatibility/native-quota-v1.json)" = "$BUILD_VERSION"
           docker build --target builder --file docker/Dockerfile --tag surreal-ci-only-builder .
           docker run --rm \
@@ -60,6 +60,8 @@ jobs:
           ./surreal start --no-banner --log none --user root --pass ci-only-not-a-secret --bind 127.0.0.1:18999 memory & pid=$!
           for i in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:18999/health && break; [ "$i" != 20 ] || { echo "memory engine not ready"; exit 1; }; sleep 0.5; done
           kill -TERM "$pid"; wait "$pid"
+          # 迁移测试通过 sql 子命令执行脚本，必须编入。
+          ./surreal sql --help > /dev/null
           version="$(./surreal version)"
           case "$version" in
             "$BUILD_VERSION+$BUILD_METADATA for linux on x86_64"|"$BUILD_VERSION+$BUILD_METADATA for linux on amd64") ;;
