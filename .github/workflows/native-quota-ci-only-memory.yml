@@ -1,0 +1,68 @@
+# CI 专用：为测试夹具编译带内存引擎的 CLI。产物不得用于生产，不发布镜像、不走 promotion。
+name: Build CI-only native-quota memory CLI
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SOURCE_SHA: 261ce7d03b9dc134eecdd0eaf6b8d7508f5afcdc
+  BUILD_VERSION: 4.0.1-native-quota.5
+  BUILD_METADATA: sha.261ce7d03b9d
+  FEATURES: allocator,jwks,cjk,storage-rocksdb,storage-tikv,storage-mem
+  ASSET: surreal-native-quota-ci-only-memory.linux-amd64.tgz
+jobs:
+  build-ci-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact source and free disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          sudo rm -rf /usr/share/swift /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/powershell || true
+          df -h /
+      - uses: ./.github/actions/build-linux
+        with:
+          arch: x86_64-unknown-linux-gnu
+          platform: amd64
+          # name=ci 且 upload=false 才不会额外加入 Cargo default features。
+          name: ci
+          upload: "false"
+          release: "true"
+          profile: release-thin
+          version-override: ${{ env.BUILD_VERSION }}
+          build-metadata: ${{ env.BUILD_METADATA }}
+          git-sha: ${{ env.SOURCE_SHA }}
+          extra-features: ${{ env.FEATURES }}
+      - name: Package CI-only evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir ci-only-output
+          test "$(tar -tzf surreal-ci.linux-amd64.tgz)" = surreal
+          cp surreal-ci.linux-amd64.tgz "ci-only-output/$ASSET"
+          binary_sha="$(sha256sum surreal | cut -d' ' -f1)"
+          test "$(tar -xOzf "ci-only-output/$ASSET" surreal | sha256sum | cut -d' ' -f1)" = "$binary_sha"
+          version="$(./surreal version)"
+          case "$version" in
+            "$BUILD_VERSION+$BUILD_METADATA for linux on x86_64"|"$BUILD_VERSION+$BUILD_METADATA for linux on amd64") ;;
+            *) echo "Unexpected CI-only CLI version/platform: $version"; exit 1 ;;
+          esac
+          jq -n --arg role ci-only-memory --arg commit "$SOURCE_SHA" --arg version "$version" \
+            --arg platform linux/amd64 --arg features "$FEATURES" --arg asset "$ASSET" \
+            --arg archive_sha256 "$(sha256sum "ci-only-output/$ASSET" | cut -d' ' -f1)" \
+            --arg binary_sha256 "$binary_sha" \
+            --arg workflow_run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{schema:1,$role,$commit,$version,$platform,features:($features|split(",")),$asset,$archive_sha256,$binary_sha256,$workflow_run}' \
+            > "ci-only-output/$ASSET.role.json"
+          cat "ci-only-output/$ASSET.role.json"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-quota-ci-only-memory-linux-amd64
+          path: ci-only-output/*
+          if-no-files-found: error
