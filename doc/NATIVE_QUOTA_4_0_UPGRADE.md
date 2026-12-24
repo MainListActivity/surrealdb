@@ -145,3 +145,37 @@ Never disable the mode by changing the variable and restarting alone: pending
 record-count deltas are then not counted, so usage is reported low and quota
 admission is no longer exact. Never run `REBUILD QUOTA` from a node with the
 mode disabled, or from an older release, while any writer has it enabled.
+
+## Reading the drain status before stopping a node
+
+`POST /_internal/drain` makes a node refuse new work, `GET` reports what it
+still has under way and `DELETE` cancels the drain. All three need explicit
+root owner credentials. A node is idle only while `draining` is `true` and
+every count below has read the number `0` for long enough to rule out a gap
+between two pieces of work.
+
+| Field | Counts |
+| --- | --- |
+| `websockets` | open WebSocket connections |
+| `pending_live` | LIVE notifications still to deliver |
+| `http_in_flight` | HTTP requests whose response is not yet written out. An idle kept-alive connection counts nothing |
+| `write_transactions_open` | write transactions neither committed nor cancelled |
+| `write_transactions_committing` | of those, the ones inside their commit, or `null` |
+| `maintenance_tasks_in_flight` | background work already started |
+
+`write_transactions_committing: null` means **unknown, not zero**. The outcome
+of at least one commit was lost, because the store's answer never came or its
+caller went away, so its writes may or may not have applied. The value does not
+recover by waiting or by restarting the drain. It lasts for the life of the
+process; a restarted process counts from `0`. Automation must not treat `null`,
+or a missing field, as `0`. An operator who finds `null` confirms the
+affected writes with their callers, checks that every other count is `0` and
+then decides whether to stop the node.
+
+The status request itself reads the store to authenticate. While the store does
+not answer, neither does the endpoint; that is not a drained node either.
+
+A response counts as written once the operating system has all of it, which
+goes on delivering it after the process exits. On `SIGTERM` the server also
+waits for its open connections to finish, for as long as the service manager
+allows before it kills the process.

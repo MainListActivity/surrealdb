@@ -1,18 +1,14 @@
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
-use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use http::{HeaderMap, StatusCode, header};
-use http_body::{Body as HttpBody, Frame, SizeHint};
 use serde::Serialize;
 use surrealdb_core::dbs::Session;
-use surrealdb_core::kvs::{Datastore, DrainPermit};
+use surrealdb_core::kvs::Datastore;
 use surrealdb_iam::Role;
 
 use super::AppState;
@@ -49,8 +45,9 @@ fn control_route(path: &str) -> bool {
 	)
 }
 
-// Wrap the outermost response, including compression and trailing frames. Dropping a
-// handler future or body releases the same permit; headers alone do not complete it.
+/// Wraps the outermost response, including compression and trailing frames. See [`in_flight`].
+///
+/// [`in_flight`]: super::in_flight
 pub(super) async fn track_http(
 	State(ds): State<Arc<Datastore>>,
 	request: Request,
@@ -60,50 +57,16 @@ pub(super) async fn track_http(
 	if path == PATH {
 		return next.run(request).await;
 	}
-	let permit = ds.drain_tracker().http(!control_route(path));
-	let response = next.run(request).await;
-	response.map(|body| Body::new(TrackedBody::new(body, permit)))
+	let user_route = !control_route(path);
+	super::in_flight::track(ds.drain_tracker(), user_route, request, next).await
 }
 
-struct TrackedBody {
-	body: Body,
-	permit: Option<DrainPermit>,
-}
-
-impl TrackedBody {
-	fn new(body: Body, permit: DrainPermit) -> Self {
-		let permit = (!body.is_end_stream()).then_some(permit);
-		Self {
-			body,
-			permit,
-		}
-	}
-}
-
-impl HttpBody for TrackedBody {
-	type Data = Bytes;
-	type Error = axum::Error;
-
-	fn poll_frame(
-		mut self: Pin<&mut Self>,
-		cx: &mut Context<'_>,
-	) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-		let frame = Pin::new(&mut self.body).poll_frame(cx);
-		if matches!(&frame, Poll::Ready(None | Some(Err(_)))) || self.body.is_end_stream() {
-			self.permit.take();
-		}
-		frame
-	}
-
-	fn is_end_stream(&self) -> bool {
-		self.body.is_end_stream()
-	}
-
-	fn size_hint(&self) -> SizeHint {
-		self.body.size_hint()
-	}
-}
-
+/// What this node still has under way, as `/_internal/drain` answers it.
+///
+/// Every count is a number, except that `write_transactions_committing` is `null` when the
+/// outcome of a commit was lost (its answer never came, or its caller went away): the write may
+/// or may not have applied. `null` is unknown, not zero. It stays for the life of the process,
+/// through a cancelled and restarted drain, and a restarted process counts from zero again.
 #[derive(Serialize)]
 struct DrainStatus {
 	draining: bool,
@@ -181,34 +144,26 @@ mod tests {
 
 	use super::*;
 
-	#[tokio::test]
-	async fn streaming_response_is_counted_through_eof_and_disconnect() {
-		use std::future::poll_fn;
-
-		use surrealdb_core::kvs::DrainTracker;
-		let tracker = Arc::new(DrainTracker::default());
-		let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
-		let body = Body::from_stream(futures::stream::unfold(rx, |mut rx| async move {
-			rx.recv().await.map(|frame| (frame, rx))
-		}));
-		let mut body = TrackedBody::new(body, tracker.http(true));
-		tx.send(Ok(Bytes::from_static(b"first"))).await.unwrap();
-		let first = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
-			.await
+	/// Operators tell an unknown commit outcome from none: the field stays, as `null`.
+	#[test]
+	fn an_unknown_commit_count_is_null_and_not_zero() {
+		let status = |committing| {
+			serde_json::to_value(DrainStatus {
+				draining: true,
+				websockets: 0,
+				pending_live: 0,
+				http_in_flight: 0,
+				write_transactions_open: 0,
+				write_transactions_committing: committing,
+				maintenance_tasks_in_flight: 0,
+			})
 			.unwrap()
-			.unwrap()
-			.into_data()
-			.unwrap();
-		assert_eq!(first.as_ref(), b"first");
-		assert_eq!(tracker.snapshot().http, 1);
-		drop(tx);
-		assert!(poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await.is_none());
-		assert_eq!(tracker.snapshot().http, 0);
-		let body = Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>());
-		let pending = TrackedBody::new(body, tracker.http(true));
-		assert_eq!(tracker.snapshot().http, 1);
-		drop(pending);
-		assert_eq!(tracker.snapshot().http, 0);
+		};
+		assert_eq!(
+			status(None).get("write_transactions_committing"),
+			Some(&serde_json::Value::Null)
+		);
+		assert_eq!(status(Some(0))["write_transactions_committing"], 0);
 	}
 
 	#[test]
