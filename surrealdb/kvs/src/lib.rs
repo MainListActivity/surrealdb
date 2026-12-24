@@ -29,6 +29,7 @@ pub mod isolation;
 pub mod key;
 pub mod maintenance;
 pub mod page;
+pub mod range_guard;
 pub mod release;
 pub mod savepoint;
 pub mod snapshot;

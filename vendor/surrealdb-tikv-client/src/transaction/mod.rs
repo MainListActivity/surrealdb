@@ -27,6 +27,8 @@ mod requests;
 pub use lock::LockResolver;
 pub use lock::ResolveLocksContext;
 pub use lock::ResolveLocksOptions;
+mod scan_path;
+pub use scan_path::ScanPath;
 mod snapshot;
 #[allow(clippy::module_inception)]
 mod transaction;

@@ -27,6 +27,7 @@ use surrealdb_kvs::{
 	DestroyRange, DestroyRangeHandle, Key, KeyRange, Maintenance, MaintenanceHandle, Metrics,
 	TransactionBuilder, TransactionType, Val,
 };
+pub use tikv::transaction::ScanPath;
 use tikv::transaction::{HeartbeatOption, ResolveLocksOptions};
 use tikv::{CheckLevel, Config, TimestampExt, TransactionClient, TransactionOptions};
 use tokio::sync::RwLock;
@@ -558,7 +559,10 @@ impl Datastore {
 					.begin_with_options(TransactionOptions::new_optimistic().read_only())
 					.await
 					.map_err(kvs_error)?;
-				let mut iter = txn.scan_keys(vec![0u8]..vec![0u8], 1).await.map_err(kvs_error)?;
+				let mut iter = ScanPath::HealthProbe
+					.scope(txn.scan_keys(vec![0u8]..vec![0u8], 1))
+					.await
+					.map_err(kvs_error)?;
 				// Drain so the iterator's drop side-effects (if any) are
 				// observed before the transaction is dropped.
 				while iter.next().is_some() {}
@@ -1732,7 +1736,13 @@ impl Transactable for Transaction {
 				rng
 			};
 			// Create the iterator
-			let mut iter = inner.tx.scan(rng, limit).await.map_err(kvs_error)?;
+			let read = inner.tx.scan(rng, limit);
+			let mut iter = if skip > 0 {
+				ScanPath::Continuation.scope(read).await
+			} else {
+				read.await
+			}
+			.map_err(kvs_error)?;
 			// Consume the iterator
 			Ok(consume_vals(&mut iter, limit))
 		})
@@ -1776,7 +1786,13 @@ impl Transactable for Transaction {
 				rng
 			};
 			// Create the iterator
-			let mut iter = inner.tx.scan_reverse(rng, limit).await.map_err(kvs_error)?;
+			let read = inner.tx.scan_reverse(rng, limit);
+			let mut iter = if skip > 0 {
+				ScanPath::Continuation.scope(read).await
+			} else {
+				read.await
+			}
+			.map_err(kvs_error)?;
 			// Consume the iterator
 			Ok(consume_vals(&mut iter, limit))
 		})
