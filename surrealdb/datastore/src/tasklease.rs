@@ -625,7 +625,7 @@ mod tests {
 
 	use chrono::Utc;
 	use surrealdb_cnf::ConfigMap;
-	use surrealdb_kvs::TransactionBuilder;
+	use surrealdb_kvs::{TransactionBuilder, TransactionType};
 	use uuid::Uuid;
 
 	use crate::clock::{ManualClock, WallClock};
