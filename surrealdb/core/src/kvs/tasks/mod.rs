@@ -628,6 +628,12 @@ impl Runner {
 		job: Job,
 		metrics_claim: Option<&RefreshClaim>,
 	) -> Progress {
+		let permit = if matches!(job, Job::Heartbeat | Job::LiveQueryRouter) {
+			dbs.drain_tracker().coordination(dbs.pending_live_deliveries())
+		} else {
+			dbs.drain_tracker().try_maintenance()
+		};
+		let Some(_permit) = permit else { return Progress::Done };
 		let started = Instant::now();
 		let res =
 			run_job(job, dbs, &self.canceller, &self.opts, self.reclaim_grace, metrics_claim).await;
@@ -919,6 +925,7 @@ fn spawn_task_node_membership_refresh(runner: Runner) -> Task {
 				_ = runner.canceller.cancelled() => break,
 				Some(_) = ticker.next() => {
 					let Some(dbs) = runner.dbs.upgrade() else { break };
+					let Some(_permit) = dbs.drain_tracker().coordination(dbs.pending_live_deliveries()) else { continue };
 					let started = Instant::now();
 					let res =
 						heartbeat(&dbs, NODE_MEMBERSHIP_UPDATE_TIMEOUT, &runner.canceller).await;
@@ -961,6 +968,7 @@ fn spawn_task_write_barrier(runner: Runner) -> Task {
 				_ = runner.canceller.cancelled() => break,
 				Some(_) = ticker.next() => {
 					let Some(dbs) = runner.dbs.upgrade() else { break };
+					let Some(_permit) = dbs.drain_tracker().coordination(dbs.pending_live_deliveries()) else { continue };
 					if let Err(e) = dbs.answer_write_barrier(&runner.canceller).await {
 						warn!("Could not answer a write barrier: {e}");
 					}

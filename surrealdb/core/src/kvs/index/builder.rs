@@ -1014,7 +1014,9 @@ impl IndexBuilder {
 		// of scope instead would drop it here, at the end of this function, and
 		// report every build finished before it had begun.
 		let guard = BuildingFinishGuard(Arc::clone(&building));
+		let permit = self.tf.drain_tracker().maintenance_continuation();
 		common::rt::spawn_detached(async move {
+			let _permit = permit;
 			let r = if waits_for_statement {
 				match b.await_statement_closed(acquired.generation, acquired.phase).await {
 					Ok(StatementWait::Closed) => b.run_acquired(acquired).await,
@@ -1649,6 +1651,7 @@ impl IndexBuilder {
 		if scope == ResumeScope::ClosingOnly && state.phase != IndexBuildPhase::Closing {
 			return Ok(false);
 		}
+		let Some(_permit) = self.tf.drain_tracker().try_maintenance() else { return Ok(false) };
 		// Claim the expired generation and spawn the resume task. A no-op result
 		// (`None`) means another scanner or a concurrent statement won the race.
 		match building.takeover_expired_build_state(None, true, false).await? {

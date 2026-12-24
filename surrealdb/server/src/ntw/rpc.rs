@@ -133,6 +133,7 @@ async fn get_handler(
 		.write_buffer_size(*cnf::WEBSOCKET_WRITE_BUFFER_SIZE)
 		// The write buffer past which backpressure applies
 		.max_write_buffer_size(*cnf::WEBSOCKET_MAX_WRITE_BUFFER_SIZE);
+	let drain_permit = state.datastore.drain_tracker().websocket();
 	// Now let's upgrade the WebSocket connection
 	Ok(ws
 		// Set the potential WebSocket protocols (JSON, CBOR, etc.)
@@ -142,7 +143,8 @@ async fn get_handler(
 			config,
 			// Handle WebSocket upgrade failures with appropriate logging
 			|err| warn!("Failed to upgrade WebSocket connection: {err}"),
-			move |socket| {
+			move |socket| async move {
+				let _drain_permit = drain_permit;
 				let live_event_ids = query
 					.as_deref()
 					.is_some_and(|query| query.split('&').any(|item| item == "live_event_ids=1"));
@@ -153,7 +155,7 @@ async fn get_handler(
 					session,
 					id,
 					live_event_ids,
-				)
+				).await
 			},
 		))
 }

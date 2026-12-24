@@ -46,7 +46,7 @@ pub struct TransactionFactory {
 	/// once: the store is read-only exactly when the cell is set, so that [`Self::transaction`]
 	/// refuses to open a write transaction. See [`Self::bookkeeping`].
 	read_only: Arc<OnceLock<String>>,
-	draining: Arc<std::sync::atomic::AtomicBool>,
+	draining: Arc<crate::drain::DrainTracker>,
 	/// The window the rate-limited fall-back policy counts in.
 	fallbacks: Arc<std::sync::Mutex<(Instant, u32)>>,
 }
@@ -104,11 +104,15 @@ impl TransactionFactory {
 
 	/// Controls admission without interrupting existing transactions.
 	pub fn set_draining(&self, draining: bool) {
-		self.draining.store(draining, std::sync::atomic::Ordering::Release);
+		self.draining.set_draining(draining);
 	}
 
 	pub fn is_draining(&self) -> bool {
-		self.draining.load(std::sync::atomic::Ordering::Acquire)
+		self.draining.is_draining()
+	}
+
+	pub fn drain_tracker(&self) -> &Arc<crate::drain::DrainTracker> {
+		&self.draining
 	}
 
 	/// Replace the feature level cell, so that every transaction opened afterwards, and every
@@ -216,6 +220,7 @@ impl TransactionFactory {
 		let build_settled = self.triggers.build_epoch.settled();
 		let live_bucket = self.triggers.live.open();
 		let live_write = self.open_live_write(write);
+		let drain_writer = matches!(write, TransactionType::Write).then(|| self.draining.writer());
 		let (inner, local) = match handle.0.open(write, isolation).await {
 			Ok(opened) => opened,
 			Err(e) => {
@@ -237,7 +242,7 @@ impl TransactionFactory {
 			sequences,
 			Arc::clone(&self.triggers),
 			Arc::clone(&self.observer),
-			Transactor::new(inner),
+			Transactor::new(inner).with_drain_writer(drain_writer),
 			&self.config,
 			catalog_epoch,
 			build_epoch,
@@ -431,6 +436,7 @@ impl TransactionFactory {
 		// transactions older than a moment never misses this one.
 		let live_bucket = self.triggers.live.open();
 		let live_write = self.open_live_write(write);
+		let drain_writer = matches!(write, TransactionType::Write).then(|| self.draining.writer());
 		// Create a new transaction on the datastore
 		let (inner, local) = match self.builder.new_transaction(write).await {
 			Ok(opened) => opened,
@@ -453,7 +459,7 @@ impl TransactionFactory {
 			sequences,
 			Arc::clone(&self.triggers),
 			Arc::clone(&self.observer),
-			Transactor::new(inner),
+			Transactor::new(inner).with_drain_writer(drain_writer),
 			&self.config,
 			catalog_epoch,
 			build_epoch,

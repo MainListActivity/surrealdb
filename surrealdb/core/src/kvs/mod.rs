@@ -63,6 +63,7 @@ pub use rollback::{
 };
 // The types of the feature level API on [`Datastore`]: the releases it names and the state it
 // reports.
+pub use surrealdb_datastore::drain::{DrainPermit, DrainTracker};
 pub use surrealdb_datastore::FeatureLevelState;
 pub(crate) use surrealdb_datastore::IntoBytes;
 pub use surrealdb_datastore::ReadRequest;

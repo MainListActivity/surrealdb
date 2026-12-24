@@ -2615,6 +2615,11 @@ impl Datastore {
 		self.transaction_factory.is_draining()
 	}
 
+	/// Per-node graceful drain tracker; shared by all transaction factory clones.
+	pub fn drain_tracker(&self) -> &Arc<surrealdb_datastore::drain::DrainTracker> {
+		self.transaction_factory.drain_tracker()
+	}
+
 	/// Number of locally queued or active LIVE deliveries.
 	pub fn pending_live_deliveries(&self) -> usize {
 		self.live_query_broker.as_ref().map_or(0, |broker| broker.pending())
