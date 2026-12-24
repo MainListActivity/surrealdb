@@ -61,11 +61,11 @@ pub use request::{
 pub use rollback::{
 	EntryFinding, GenerationFinding, LedgerFinding, RollbackCheck, RollbackVerdict,
 };
+pub(crate) use surrealdb_datastore::IntoBytes;
 // The types of the feature level API on [`Datastore`]: the releases it names and the state it
 // reports.
-pub use surrealdb_datastore::FeatureLevelState;
-pub(crate) use surrealdb_datastore::IntoBytes;
-pub use surrealdb_datastore::ReadRequest;
+pub use surrealdb_datastore::drain::{DrainPermit, DrainTracker};
+pub use surrealdb_datastore::{FeatureLevelState, ReadRequest};
 
 /// Whether `error` is a refusal to open a transaction at an isolation level the
 /// datastore does not offer.

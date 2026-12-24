@@ -662,7 +662,9 @@ impl SurrealRouter {
 		// Add the `/ns/{ns}[/db/{db}]/{method}` forms. This wraps the finished
 		// router, so a scoped request is rewritten before any middleware reads
 		// its path.
-		let axum_app = scope::mount(axum_app);
+		// Count even a scoped request rejected before forwarding to the inner router.
+		let axum_app = scope::mount(axum_app)
+			.layer(middleware::from_fn_with_state(Arc::clone(&ds), drain::track_http));
 
 		Ok(Self {
 			router: axum_app,

@@ -537,6 +537,18 @@ fn drain_refuses_new_admission_but_preserves_existing_live_delivery() {
 		let started =
 			http.post(&drain).basic_auth(USER, Some(PASS)).send().await.expect("start drain");
 		assert_eq!(started.status(), reqwest::StatusCode::OK);
+		let counts: serde_json::Value =
+			serde_json::from_slice(&started.bytes().await.unwrap()).unwrap();
+		assert_eq!(counts["draining"], true);
+		assert_eq!(counts["websockets"], 1);
+		assert_eq!(counts["http_in_flight"], 0, "the drain request must not count itself");
+		for name in [
+			"write_transactions_open",
+			"write_transactions_committing",
+			"maintenance_tasks_in_flight",
+		] {
+			assert!(counts[name].is_u64(), "missing drain count: {name}");
+		}
 		for path in ["/ready", "/health"] {
 			let probe = http.get(format!("{url}{path}")).send().await.expect("draining probe");
 			assert_eq!(probe.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE, "{path}");

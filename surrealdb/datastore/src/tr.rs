@@ -18,6 +18,7 @@ use crate::{IntoBytes, Result, Val};
 
 /// A set of undoable updates and requests against a dataset.
 pub struct Transactor {
+	drain_writer: Option<Box<crate::drain::DrainWriter>>,
 	/// The underlying transaction.
 	///
 	/// Crate-private, because reaching it is reaching past what
@@ -98,6 +99,7 @@ impl Transactor {
 			writes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
 			written: Default::default(),
 			absence: Default::default(),
+			drain_writer: None,
 			record_writes,
 		}
 	}
@@ -115,8 +117,17 @@ impl Transactor {
 			writes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
 			written: Default::default(),
 			absence: Default::default(),
+			drain_writer: None,
 			record_writes: None,
 		}
+	}
+
+	pub(crate) fn with_drain_writer(
+		mut self,
+		writer: Option<Box<crate::drain::DrainWriter>>,
+	) -> Self {
+		self.drain_writer = writer;
+		self
 	}
 
 	/// Whether this is a speculation's view: reads and writes of the current
@@ -451,7 +462,13 @@ impl Transactor {
 	)]
 	pub async fn cancel(&self) -> Result<()> {
 		self.absence.discard().await;
-		self.inner.cancel().await
+		let result = self.inner.cancel().await;
+		if result.is_ok()
+			&& let Some(w) = &self.drain_writer
+		{
+			w.close();
+		}
+		result
 	}
 
 	/// Commit a transaction.
@@ -468,7 +485,18 @@ impl Transactor {
 	)]
 	pub(crate) async fn commit(&self) -> Result<()> {
 		self.absence.flush_all(self.inner.as_ref(), self.record_writes.as_deref()).await?;
-		self.inner.commit().await
+		let pending = self.drain_writer.as_ref().map(|w| w.committing());
+		let result = self.inner.commit().await;
+		if let Some(pending) = pending {
+			pending
+				.returned(!matches!(&result, Err(surrealdb_kvs::Error::CommitOutcomeUnknown(_))));
+		}
+		if (result.is_ok() || self.closed())
+			&& let Some(w) = &self.drain_writer
+		{
+			w.close();
+		}
+		result
 	}
 
 	/// Commit the transaction without waiting for the store's own sync.
@@ -491,7 +519,18 @@ impl Transactor {
 	/// build-state commits itself.
 	pub(crate) async fn commit_deferred(&self) -> Result<()> {
 		self.absence.flush_all(self.inner.as_ref(), self.record_writes.as_deref()).await?;
-		self.inner.commit_unsynced().await
+		let pending = self.drain_writer.as_ref().map(|w| w.committing());
+		let result = self.inner.commit_unsynced().await;
+		if let Some(pending) = pending {
+			pending
+				.returned(!matches!(&result, Err(surrealdb_kvs::Error::CommitOutcomeUnknown(_))));
+		}
+		if (result.is_ok() || self.closed())
+			&& let Some(w) = &self.drain_writer
+		{
+			w.close();
+		}
+		result
 	}
 
 	/// Check if a key exists in the datastore.

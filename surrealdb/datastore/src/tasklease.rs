@@ -550,6 +550,18 @@ impl LeaseHandler {
 			}
 		};
 
+		// A pass admitted before drain may finish under its existing lease. A fresh
+		// acquisition/takeover must still pass the local gate at the claim point.
+		let renewal =
+			previous_lease.as_ref().is_some_and(|p| p.owner == self.node && p.expiration > current);
+		let _admitted = if renewal {
+			None
+		} else if let Some(permit) = self.tf.drain_tracker().try_maintenance() {
+			Some(permit)
+		} else {
+			tx.cancel().await?;
+			return Ok(false);
+		};
 		let new_lease = TaskLease {
 			owner: self.node,
 			expiration: current + self.lease_duration,
@@ -614,7 +626,7 @@ mod tests {
 
 	use chrono::Utc;
 	use surrealdb_cnf::ConfigMap;
-	use surrealdb_kvs::TransactionBuilder;
+	use surrealdb_kvs::{TransactionBuilder, TransactionType};
 	use uuid::Uuid;
 
 	use crate::clock::{ManualClock, WallClock};
@@ -792,6 +804,36 @@ mod tests {
 		let tf = TransactionFactory::new(triggers, builder, Arc::new(Default::default()));
 		let sequences = Sequences::new(tf.clone(), Uuid::new_v4());
 		(tf, sequences)
+	}
+
+	#[tokio::test]
+	async fn drain_prevents_an_unclaimed_lease_and_tracks_real_writes_until_close() {
+		let (tf, sequences) = mem_factory().await;
+		let read = tf.transaction(TransactionType::Read, sequences.clone()).await.unwrap();
+		assert_eq!(tf.drain_tracker().snapshot().writers, 0);
+		let tx = tf.transaction(TransactionType::Write, sequences.clone()).await.unwrap();
+		let lease = LeaseHandler::new(
+			sequences.clone(),
+			Uuid::new_v4(),
+			tf.clone(),
+			TaskLeaseType::ChangeFeedCleanup,
+			std::time::Duration::from_secs(60),
+		)
+		.unwrap();
+		tf.set_draining(true);
+		assert_eq!(tf.drain_tracker().snapshot().writers, 1);
+		assert!(!lease.has_lease().await.unwrap());
+		tx.commit().await.unwrap();
+		assert_eq!(
+			(tf.drain_tracker().snapshot().writers, tf.drain_tracker().snapshot().commits),
+			(0, Some(0))
+		);
+		read.cancel().await.unwrap();
+		tf.set_draining(false);
+		assert!(lease.has_lease().await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sequences).await.unwrap();
+		tx.cancel().await.unwrap();
+		assert_eq!(tf.drain_tracker().snapshot().writers, 0);
 	}
 
 	/// Tests the lease renewal behavior when a node already owns a lease.
