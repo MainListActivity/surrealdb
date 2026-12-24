@@ -2,12 +2,21 @@
 name: Build CI-only native-quota memory CLI
 on:
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "要编译的完整提交（40 位小写十六进制）"
+        required: true
+        type: string
+      build_version:
+        description: "该提交的 fork 版本，例如 4.0.1-native-quota.6；必须与源码兼容清单一致"
+        required: true
+        type: string
+run-name: "CI-only memory CLI ${{ inputs.build_version }} @ ${{ inputs.source_sha }}"
 permissions:
   contents: read
 env:
-  SOURCE_SHA: 261ce7d03b9dc134eecdd0eaf6b8d7508f5afcdc
-  BUILD_VERSION: 4.0.1-native-quota.5
-  BUILD_METADATA: sha.261ce7d03b9d
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  BUILD_VERSION: ${{ inputs.build_version }}
   FEATURES: allocator,jwks,cjk,storage-rocksdb,storage-tikv,storage-mem,cli
   ASSET: surreal-native-quota-ci-only-memory.linux-amd64.tgz
 jobs:
@@ -15,6 +24,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
+      # 输入只经环境变量传入脚本；格式不符就在取源码之前停止。
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "source_sha must be a full lowercase commit SHA"; exit 1; }
+          [[ "$BUILD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-native-quota\.[1-9][0-9]*$ ]] || { echo "build_version must look like 4.0.1-native-quota.6"; exit 1; }
+          echo "BUILD_METADATA=sha.${SOURCE_SHA:0:12}" >> "$GITHUB_ENV"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ env.SOURCE_SHA }}
