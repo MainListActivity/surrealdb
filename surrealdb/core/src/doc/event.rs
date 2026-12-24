@@ -331,7 +331,9 @@ impl ClaimRenewalGuard {
 		let interval = (EVENT_CLAIM_TTL / 3).max(Duration::from_millis(1));
 		#[cfg(test)]
 		let interval = Duration::from_millis(100);
+		let permit = tf.drain_tracker().maintenance_continuation();
 		let handle = spawn(async move {
+			let _permit = permit;
 			loop {
 				sleep(interval).await;
 				let Ok(tx) = tf.transaction(Write, sequences.clone()).await else {
@@ -734,6 +736,9 @@ impl AsyncEventContext {
 	/// settled by the run; one of the claim's or the settlement's transaction
 	/// is reported, and leaves the entry in place for the next pass.
 	async fn run_event_checked(mut self) -> EntryOutcome {
+		let Some(_permit) = self.tf.drain_tracker().try_maintenance() else {
+			return EntryOutcome::Held;
+		};
 		match self.claim().await {
 			Ok(true) => {}
 			Ok(false) => return EntryOutcome::Held,
