@@ -117,7 +117,14 @@ yanked = "warn"
 #   is no upgrade that clears it. It reaches us only through `wasmtimer 0.4.3`, which uses it
 #   for pinned-timer polling internals: a small, stable utility crate with no unsafe of ours.
 #   Clearing it means wasmtimer dropping the dependency or the workspace moving off wasmtimer.
+# - for RUSTSEC-2026-0709, `rquickjs-sys 0.14.0` vendors a quickjs-ng snapshot with known
+#   use-after-free bugs. It reaches us only through the optional `scripting` feature, which the
+#   native-quota release builds do not enable (`--no-default-features` with allocator, jwks, cjk,
+#   storage-rocksdb and storage-tikv), so the engine is not compiled into the shipped binaries.
+#   Do not enable `scripting` in a shipped build while this entry exists. Clearing it means moving
+#   `js` to rquickjs 0.15, tracked separately.
 ignore = [
+    "RUSTSEC-2026-0709",
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0542",
     "RUSTSEC-2026-0620",
