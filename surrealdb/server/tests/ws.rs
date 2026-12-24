@@ -22,8 +22,9 @@ use futures::{SinkExt, StreamExt};
 use surrealdb_core::CommunityComposer;
 use surrealdb_core::kvs::Datastore;
 use surrealdb_rpc::capabilities::Capabilities;
-use surrealdb_server::ntw::{RouterOptions, SurrealRouter};
-use tokio::net::TcpStream;
+use surrealdb_server::ntw::{InFlightAcceptor, RouterOptions, SurrealRouter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -81,6 +82,7 @@ impl TestServer {
 			let handle = handle.clone();
 			async move {
 				axum_server::bind("127.0.0.1:0".parse().expect("address"))
+					.acceptor(InFlightAcceptor::new(axum_server::accept::NoDelayAcceptor::new()))
 					.handle(handle)
 					.serve(app.into_make_service_with_connect_info::<SocketAddr>())
 					.await
@@ -515,6 +517,99 @@ fn live_event_ids_match_across_subscriptions_and_differ_across_writes() {
 	});
 }
 
+/// What the drain endpoint reports for HTTP requests in flight.
+async fn http_in_flight(http: &reqwest::Client, address: SocketAddr) -> u64 {
+	let answer = http
+		.get(format!("http://{address}/_internal/drain"))
+		.basic_auth(USER, Some(PASS))
+		.send()
+		.await
+		.expect("drain status");
+	let counts: serde_json::Value =
+		serde_json::from_slice(&answer.bytes().await.expect("drain body")).expect("drain JSON");
+	counts["http_in_flight"].as_u64().expect("a count")
+}
+
+async fn nothing_in_flight(http: &reqwest::Client, address: SocketAddr) {
+	tokio::time::timeout(READ_TIMEOUT, async {
+		while http_in_flight(http, address).await != 0 {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the request stayed in flight");
+}
+
+/// Sends a request and reads only the start of its answer, with a receive buffer far smaller than
+/// the rest.
+async fn slow_client(address: SocketAddr, method: &str, path: &str, body: &str) -> TcpStream {
+	let socket = TcpSocket::new_v4().expect("socket");
+	socket.set_recv_buffer_size(4096).expect("receive buffer");
+	let mut stream = socket.connect(address).await.expect("connect");
+	let length = body.len();
+	let request = format!(
+		"{method} {path} HTTP/1.1\r\nHost: t\r\nAuthorization: Basic cm9vdDpyb290\r\n\
+		 Accept: application/json\r\nSurreal-NS: test\r\nSurreal-DB: test\r\n\
+		 Content-Length: {length}\r\n\r\n{body}"
+	);
+	stream.write_all(request.as_bytes()).await.expect("request");
+	let mut start = [0; 100];
+	stream.read_exact(&mut start).await.expect("the start of the answer");
+	assert!(start.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&start));
+	stream
+}
+
+/// A drain that reads zero while a client still waits for most of its answer would let the node
+/// be stopped under it.
+#[test]
+fn drain_counts_an_answer_until_a_slow_client_has_it() {
+	with_big_stack(|| async {
+		let server = TestServer::start().await;
+		let address = server.address;
+		let mut client = server.connect().await;
+		for _ in 0..30 {
+			let written = client
+				.request(serde_json::json!({
+					"id": "fill", "method": "query",
+					"params": ["CREATE big SET v = string::repeat('x', 1000000) RETURN NONE;"],
+				}))
+				.await;
+			assert_eq!(written["result"][0]["status"], "OK", "{written}");
+		}
+		let http = reqwest::Client::new();
+		for (method, path, body) in [("POST", "/sql", "SELECT * FROM big;"), ("GET", "/export", "")]
+		{
+			for finishes in [true, false] {
+				let mut slow = slow_client(address, method, path, body).await;
+				for _ in 0..40 {
+					assert_eq!(http_in_flight(&http, address).await, 1, "{path}");
+					tokio::time::sleep(Duration::from_millis(25)).await;
+				}
+				if finishes {
+					// The connection is kept alive: the answer ends, the client does not.
+					let mut left = vec![0; 1 << 20];
+					let mut read = 0;
+					while read < 30_000_000 {
+						read += slow.read(&mut left).await.expect("the rest of the answer");
+					}
+					while let Ok(more) =
+						tokio::time::timeout(Duration::from_millis(500), slow.read(&mut left)).await
+					{
+						assert_ne!(more.expect("the end of the answer"), 0, "closed by the server");
+					}
+					nothing_in_flight(&http, address).await;
+					// The same connection serves another request.
+					slow.write_all(b"GET /version HTTP/1.1\r\nHost: t\r\n\r\n").await.unwrap();
+					assert_ne!(slow.read(&mut left).await.expect("a second answer"), 0);
+				} else {
+					drop(slow);
+				}
+				nothing_in_flight(&http, address).await;
+			}
+		}
+	});
+}
+
 #[test]
 fn drain_refuses_new_admission_but_preserves_existing_live_delivery() {
 	with_big_stack(|| async {
@@ -537,6 +632,18 @@ fn drain_refuses_new_admission_but_preserves_existing_live_delivery() {
 		let started =
 			http.post(&drain).basic_auth(USER, Some(PASS)).send().await.expect("start drain");
 		assert_eq!(started.status(), reqwest::StatusCode::OK);
+		let counts: serde_json::Value =
+			serde_json::from_slice(&started.bytes().await.unwrap()).unwrap();
+		assert_eq!(counts["draining"], true);
+		assert_eq!(counts["websockets"], 1);
+		assert_eq!(counts["http_in_flight"], 0, "the drain request must not count itself");
+		for name in [
+			"write_transactions_open",
+			"write_transactions_committing",
+			"maintenance_tasks_in_flight",
+		] {
+			assert!(counts[name].is_u64(), "missing drain count: {name}");
+		}
 		for path in ["/ready", "/health"] {
 			let probe = http.get(format!("{url}{path}")).send().await.expect("draining probe");
 			assert_eq!(probe.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE, "{path}");

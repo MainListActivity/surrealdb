@@ -11630,6 +11630,59 @@ async fn a_diskann_frame_outlives_its_phase_two_wait() -> Result<()> {
 	Ok(())
 }
 
+/// A DiskANN compaction frame runs in a task of its own and outlives the pass that started it.
+/// A draining node counts it until it has ended, so it is never stopped under a frame's write.
+#[cfg(all(feature = "kv-mem", diskann))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draining_node_counts_a_diskann_frame_its_pass_left() -> Result<()> {
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(
+		&ds,
+		&session,
+		"DEFINE INDEX dx ON t FIELDS vec DISKANN DIMENSION 8 DIST EUCLIDEAN TYPE F32;
+		 CREATE |t:1500| SET vec = [rand::float(), rand::float(), rand::float(), rand::float(),
+			rand::float(), rand::float(), rand::float(), rand::float()] RETURN NONE",
+	)
+	.await?;
+	let tracker = Arc::clone(ds.drain_tracker());
+	timeout(Duration::from_secs(120), async {
+		let mut delay = 0;
+		loop {
+			delay = (delay + 7) % 60;
+			assert!(compacting(&ds, &session, "dx").await?, "every frame ended before its pass");
+			ds.set_draining(false);
+			let pass = tokio::spawn(Datastore::index_compaction(
+				Arc::clone(&ds),
+				Duration::from_secs(1),
+				CancellationToken::new(),
+			));
+			sleep(Duration::from_millis(delay)).await;
+			ds.set_draining(true);
+			pass.abort();
+			let _ = pass.await;
+			// Nothing but a frame can be counted here: no task runner is started, and the pass,
+			// with any lease it was taking, is gone.
+			let left = tracker.snapshot();
+			if left.maintenance == 0 {
+				assert_eq!(left.writers, 0, "a frame went on uncounted");
+				continue;
+			}
+			assert_eq!(left.maintenance, 1);
+			loop {
+				let now = tracker.snapshot();
+				if now.maintenance == 0 {
+					assert_eq!((now.writers, now.commits), (0, Some(0)));
+					return Ok::<_, anyhow::Error>(());
+				}
+				sleep(Duration::from_millis(1)).await;
+			}
+		}
+	})
+	.await??;
+	ds.set_draining(false);
+	Ok(())
+}
+
 /// The full-text half of [`info_for_index_reports_an_undrained_compaction_queue`].
 ///
 /// A full-text read folds its term and statistics deltas into the compacted

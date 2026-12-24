@@ -36,6 +36,7 @@ use surrealdb_datastore::values::index_build::{IndexBuildPhase, IndexBuildState}
 use surrealdb_datastore::{FeatureLevelCell, FeatureLevelState, ReadRequest};
 use surrealdb_expr::parser::Query as Ast;
 use surrealdb_kvs::TransactionType::*;
+use surrealdb_kvs::range_guard::RangeGuard;
 use surrealdb_kvs::value::EncodeContext;
 use surrealdb_kvs::{
 	DestroyRange, DestroyRangeHandle, FeatureLevel, Isolation, Maintenance, MaintenanceHandle,
@@ -2613,6 +2614,11 @@ impl Datastore {
 
 	pub fn is_draining(&self) -> bool {
 		self.transaction_factory.is_draining()
+	}
+
+	/// Per-node graceful drain tracker; shared by all transaction factory clones.
+	pub fn drain_tracker(&self) -> &Arc<surrealdb_datastore::drain::DrainTracker> {
+		self.transaction_factory.drain_tracker()
 	}
 
 	/// Number of locally queued or active LIVE deliveries.
@@ -8611,7 +8617,13 @@ impl Datastore {
 		through: Option<&[u8]>,
 		held: &[(Vec<u8>, V)],
 	) {
-		if sightings.is_empty() || matches!((after, through), (Some(a), Some(b)) if a >= b) {
+		if matches!((after, through), (Some(a), Some(b)) if a >= b) {
+			static HITS: std::sync::LazyLock<RangeGuard> =
+				std::sync::LazyLock::new(Default::default);
+			HITS.hit("prune_reclaim_sightings", "background_reclaim");
+			return;
+		}
+		if sightings.is_empty() {
 			return;
 		}
 		let lower = after.map_or(Bound::Unbounded, Bound::Excluded);

@@ -16,6 +16,7 @@ pub mod grpc;
 pub(crate) mod headers;
 pub mod health;
 pub mod import;
+mod in_flight;
 mod input;
 pub mod key;
 pub mod kvexport;
@@ -72,6 +73,7 @@ use tower_http::sensitive_headers::{
 use tower_http::trace::TraceLayer;
 
 use self::headers::{AUTH_DB, AUTH_NS, DB, ID, NS};
+pub use self::in_flight::InFlightAcceptor;
 /// Re-exported so an edition overriding `/ready` can reuse the community
 /// readiness decision; pair it with [`community_router`] to omit the built-in
 /// `/ready` route.
@@ -662,7 +664,9 @@ impl SurrealRouter {
 		// Add the `/ns/{ns}[/db/{db}]/{method}` forms. This wraps the finished
 		// router, so a scoped request is rewritten before any middleware reads
 		// its path.
-		let axum_app = scope::mount(axum_app);
+		// Count even a scoped request rejected before forwarding to the inner router.
+		let axum_app = scope::mount(axum_app)
+			.layer(middleware::from_fn_with_state(Arc::clone(&ds), drain::track_http));
 
 		Ok(Self {
 			router: axum_app,
@@ -835,7 +839,7 @@ pub async fn init_with_metrics<F: RouterFactory>(
 		// Disable Nagle's algorithm on the raw TCP stream before the TLS handshake
 		let acceptor = RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor::new());
 		// Setup the Axum server with TLS
-		let server = axum_server::bind(opt.bind).acceptor(acceptor);
+		let server = axum_server::bind(opt.bind).acceptor(InFlightAcceptor::new(acceptor));
 		// Log the server startup to the CLI
 		info!(target: LOG, "Started web server on {}", &opt.bind);
 		// Start the server and listen for connections
@@ -845,7 +849,8 @@ pub async fn init_with_metrics<F: RouterFactory>(
 			.await
 	} else {
 		// Setup the Axum server, disabling Nagle's algorithm on accepted connections
-		let server = axum_server::bind(opt.bind).acceptor(NoDelayAcceptor::new());
+		let server =
+			axum_server::bind(opt.bind).acceptor(InFlightAcceptor::new(NoDelayAcceptor::new()));
 		// Log the server startup to the CLI
 		info!(target: LOG, "Started web server on {}", &opt.bind);
 		// Start the server and listen for connections

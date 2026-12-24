@@ -26,25 +26,56 @@ pub(super) async fn admission(
 	request: Request,
 	next: Next,
 ) -> Response {
-	if datastore.is_draining()
-		&& !matches!(
-			request.uri().path(),
-			PATH | crate::live_peer::PATH
-				| crate::ntw::catalog_mode::PATH
-				| crate::ntw::capabilities_endpoint::PATH
-				| "/ready" | "/health"
-				| "/status" | "/metrics"
-		) {
+	if datastore.is_draining() && !control_route(request.uri().path()) {
 		return Error::Draining.into_response();
 	}
 	next.run(request).await
 }
 
+fn control_route(path: &str) -> bool {
+	matches!(
+		path,
+		PATH | crate::live_peer::PATH
+			| crate::ntw::catalog_mode::PATH
+			| crate::ntw::capabilities_endpoint::PATH
+			| "/ready"
+			| "/health"
+			| "/status"
+			| "/metrics"
+	)
+}
+
+/// Wraps the outermost response, including compression and trailing frames. See [`in_flight`].
+///
+/// [`in_flight`]: super::in_flight
+pub(super) async fn track_http(
+	State(ds): State<Arc<Datastore>>,
+	request: Request,
+	next: Next,
+) -> Response {
+	let path = request.uri().path();
+	if path == PATH {
+		return next.run(request).await;
+	}
+	let user_route = !control_route(path);
+	super::in_flight::track(ds.drain_tracker(), user_route, request, next).await
+}
+
+/// What this node still has under way, as `/_internal/drain` answers it.
+///
+/// Every count is a number, except that `write_transactions_committing` is `null` when the
+/// outcome of a commit was lost (its answer never came, or its caller went away): the write may
+/// or may not have applied. `null` is unknown, not zero. It stays for the life of the process,
+/// through a cancelled and restarted drain, and a restarted process counts from zero again.
 #[derive(Serialize)]
 struct DrainStatus {
 	draining: bool,
 	websockets: usize,
 	pending_live: usize,
+	http_in_flight: usize,
+	write_transactions_open: usize,
+	write_transactions_committing: Option<usize>,
+	maintenance_tasks_in_flight: usize,
 }
 
 async fn status(
@@ -94,9 +125,15 @@ fn authorize(session: &Session, headers: &HeaderMap) -> Result<(), StatusCode> {
 }
 
 async fn snapshot(app: &AppState, rpc: &RpcState) -> Json<DrainStatus> {
+	let sockets = rpc.web_sockets.read().await.len();
+	let work = app.datastore.drain_tracker().snapshot();
 	Json(DrainStatus {
-		draining: app.datastore.is_draining(),
-		websockets: rpc.web_sockets.read().await.len(),
+		draining: work.draining,
+		websockets: sockets.max(work.websockets),
+		http_in_flight: work.http,
+		write_transactions_open: work.writers,
+		write_transactions_committing: work.commits,
+		maintenance_tasks_in_flight: work.maintenance,
 		pending_live: app.datastore.pending_live_deliveries(),
 	})
 }
@@ -106,6 +143,28 @@ mod tests {
 	use http::HeaderValue;
 
 	use super::*;
+
+	/// Operators tell an unknown commit outcome from none: the field stays, as `null`.
+	#[test]
+	fn an_unknown_commit_count_is_null_and_not_zero() {
+		let status = |committing| {
+			serde_json::to_value(DrainStatus {
+				draining: true,
+				websockets: 0,
+				pending_live: 0,
+				http_in_flight: 0,
+				write_transactions_open: 0,
+				write_transactions_committing: committing,
+				maintenance_tasks_in_flight: 0,
+			})
+			.unwrap()
+		};
+		assert_eq!(
+			status(None).get("write_transactions_committing"),
+			Some(&serde_json::Value::Null)
+		);
+		assert_eq!(status(Some(0))["write_transactions_committing"], 0);
+	}
 
 	#[test]
 	fn drain_requires_explicit_root_owner_credentials() {

@@ -1408,9 +1408,11 @@ impl Materialiser {
 					let ikb = ikb.clone();
 					let canceller = canceller.clone();
 					let places = places.clone();
-					common::rt::spawn(
-						async move { this.diskann_frame(&ikb, &canceller, &places).await },
-					)
+					let permit = this.builder.tf.drain_tracker().maintenance_continuation();
+					common::rt::spawn(async move {
+						let _permit = permit;
+						this.diskann_frame(&ikb, &canceller, &places).await
+					})
 				};
 				match frame.await {
 					Ok(step) => step,
@@ -1429,7 +1431,9 @@ impl Materialiser {
 				let frame_ikb = ikb.clone();
 				let canceller = canceller.clone();
 				let places = places.clone();
+				let permit = this.builder.tf.drain_tracker().maintenance_continuation();
 				common::rt::spawn_detached(async move {
+					let _permit = permit;
 					// The send fails only when this pass was dropped while the frame ran. The
 					// frame has finished its own transaction by then, and nobody is left to
 					// act on its step, so there is nothing to do with the error.
