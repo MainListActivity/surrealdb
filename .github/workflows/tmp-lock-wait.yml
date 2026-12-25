@@ -1,7 +1,7 @@
 name: Temporary lock wait check
 on:
   push:
-    branches: [test/plan-20261225]
+    branches: [test/fix-20261225]
 permissions:
   contents: read
   actions: read
@@ -12,14 +12,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{tiny: 'yes', mem: '2GB', bin: old, ac: 'false', drain: 'true', n: 25, fault: planned, rep: 1}, {tiny: 'no', mem: '2GB', bin: old, ac: 'false', drain: 'true', n: 25, fault: planned, rep: 1}, {tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', n: 25, fault: planned, rep: 1}]
+        include: [{fault: reply, n: 20, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: reply, n: 20, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 3}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 4}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 5}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 6}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 7}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 8}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 9}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 10}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 11}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 12}, {fault: both, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: both, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: mute, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: mute, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: mute, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 3}, {fault: mute, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: mute, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: mute-kill, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: mute-kill, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with: { name: cli-amd64, path: "${{ runner.temp }}", run-id: 51823486834, github-token: "${{ github.token }}" }
+        with: { name: cli-amd64, path: "${{ runner.temp }}", run-id: 51840981556, github-token: "${{ github.token }}" }
       - run: |
-          cd "$RUNNER_TEMP"; mkdir new; tar -xzf surreal-native-quota.linux-amd64.tgz -C new; new/surreal version | grep -F ee9135483a54
+          cd "$RUNNER_TEMP"; mkdir new; tar -xzf surreal-native-quota.linux-amd64.tgz -C new; new/surreal version | grep -F 56fab897c404
           mkdir old; curl -fsSL --proto '=https' -o old.tgz https://github.com/MainListActivity/surreal_ck/releases/download/native-quota-runtime-1449c04c16f7/surreal-native-quota.linux-amd64.tgz
           echo "acd633c522640d4868e35e1aca82529b6fcd4100e19fe989dc109467fcf46fc4  old.tgz" | sha256sum -c -
           tar -xzf old.tgz -C old
@@ -29,7 +29,7 @@ jobs:
           sed -i '/tikv-$i"/s/docker run --rm -d/docker run -d/' scripts/native-quota/disposable_tikv_ci.sh
           grep -n 'docker run' scripts/native-quota/disposable_tikv_ci.sh
           sed -i 's/^memory-usage-limit = "768MB"/memory-usage-limit = "${{ matrix.mem }}"/' scripts/native-quota/disposable_tikv_ci.sh; sed -n '/cat >/,/^EOF/p' scripts/native-quota/disposable_tikv_ci.sh
-          [ '${{ matrix.fault }}' = planned ] || sed -i 's/127.0.0.1:2016\([0-2]\):2016/127.0.0.1:3016\1:2016/g' scripts/native-quota/disposable_tikv_ci.sh; grep -n '2016[0-2]:' scripts/native-quota/disposable_tikv_ci.sh
+          case '${{ matrix.fault }}' in planned|both) true;; *) false;; esac || sed -i 's/127.0.0.1:2016\([0-2]\):2016/127.0.0.1:3016\1:2016/g' scripts/native-quota/disposable_tikv_ci.sh; grep -n '2016[0-2]:' scripts/native-quota/disposable_tikv_ci.sh
           python3 -m venv "$RUNNER_TEMP/venv"; "$RUNNER_TEMP/venv/bin/pip" -q install grpcio==1.76.0
           bash scripts/native-quota/disposable_tikv_ci.sh start
       - env:
