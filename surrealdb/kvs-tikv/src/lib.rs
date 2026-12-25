@@ -284,6 +284,10 @@ fn kvs_error(e: tikv::Error) -> Error {
 			..
 		}
 		| tikv::Error::StringError(_)
+		| tikv::Error::ProtocolViolation {
+			..
+		}
+		| tikv::Error::TxnNotFound(_)
 		| tikv::Error::PessimisticLockError {
 			..
 		}

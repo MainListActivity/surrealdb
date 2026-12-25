@@ -13,8 +13,9 @@ https://github.com/surrealdb/tikv-client (Apache-2.0, `LICENSE` included).
 
 ### Patches applied
 
-The changes are in `src/transaction/transaction.rs` and
-`tests/failpoint_tests.rs`:
+Items 1 to 3 are in `src/transaction/transaction.rs` and
+`tests/failpoint_tests.rs`, item 4 in `src/transaction/lock.rs`,
+`src/transaction/requests.rs` and `src/common/errors.rs`:
 
 1. **The heartbeat loop survives a failed send.** Upstream, the loop
    propagates the first error out of the heartbeat task, ending TTL
@@ -31,6 +32,12 @@ The changes are in `src/transaction/transaction.rs` and
    one, so tests can hold a transaction in the pre-primary window.
 3. **Two heartbeat tests** in `tests/failpoint_tests.rs`, the renewal
    evidence below.
+4. **Lock resolution of upstream tikv/client-rust#561** (`3408d95`),
+   with the transaction-file and shared-lock parts left out, as this
+   copy's protocol has neither. An encountered lock is settled by
+   `CheckTxnStatus` on the primary, and an expired async-commit primary
+   by all of its secondaries. `resolve_locks` takes no caller timestamp
+   here and passes zero. Unit tests are in `src/transaction/lock.rs`.
 
 ### Verifying tests
 
@@ -47,4 +54,5 @@ When an upstream release carries an equivalent fix, drop the
 `[patch.crates-io]` entry in the workspace `Cargo.toml`, delete this
 directory, and re-lock (`cargo update -p surrealdb-tikv-client`).
 Compare upstream's `start_auto_heartbeat` loop first: if a send failure
-still ends the loop, the patch is still needed.
+still ends the loop, the patch is still needed. For item 4, check that
+its `resolve_locks` calls `CheckSecondaryLocks`.

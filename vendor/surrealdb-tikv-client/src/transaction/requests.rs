@@ -45,6 +45,7 @@ use crate::timestamp::TimestampExt;
 use crate::transaction::requests::kvrpcpb::prewrite_request::PessimisticAction;
 use crate::transaction::HasLocks;
 use crate::util::iter::FlatMapOkIterExt;
+use crate::Error;
 use crate::KvPair;
 use crate::Result;
 use crate::Value;
@@ -737,6 +738,21 @@ pub enum TransactionStatusKind {
 }
 
 impl TransactionStatus {
+    /// A final status established outside `CheckTxnStatus`, e.g. by async-commit recovery: a
+    /// positive commit version means committed, zero means rolled back.
+    pub fn from_commit_version(commit_version: u64) -> Self {
+        let kind = if commit_version == 0 {
+            TransactionStatusKind::RolledBack
+        } else {
+            TransactionStatusKind::Committed(Timestamp::from_version(commit_version))
+        };
+        TransactionStatus {
+            kind,
+            action: kvrpcpb::Action::NoAction,
+            is_expired: false,
+        }
+    }
+
     pub fn check_ttl(&mut self, current: Timestamp) {
         if let TransactionStatusKind::Locked(ref ttl, ref lock_info) = self.kind {
             if current.physical - Timestamp::from_version(lock_info.lock_version).physical
@@ -747,29 +763,45 @@ impl TransactionStatus {
         }
     }
 
-    // is_cacheable checks whether the transaction status is certain.
-    // If transaction is already committed, the result could be cached.
-    // Otherwise:
-    //   If l.LockType is pessimistic lock type:
-    //       - if its primary lock is pessimistic too, the check txn status result should not be cached.
-    //       - if its primary lock is prewrite lock type, the check txn status could be cached.
-    //   If l.lockType is prewrite lock type:
-    //       - always cache the check txn status result.
-    // For prewrite locks, their primary keys should ALWAYS be the correct one and will NOT change.
-    pub fn is_cacheable(&self) -> bool {
-        match &self.kind {
-            TransactionStatusKind::RolledBack | TransactionStatusKind::Committed(..) => true,
-            TransactionStatusKind::Locked(..) if self.is_expired => matches!(
+    /// Whether the transaction's fate is settled: it is committed, or a rollback record exists
+    /// on its primary key. This is client-go's `TxnStatus.IsStatusDetermined`.
+    ///
+    /// A `RolledBack` kind alone does not settle it. When `CheckTxnStatus` is sent for a
+    /// pessimistic lock (`resolving_pessimistic_lock`), TiKV deliberately writes no rollback
+    /// record and answers with no lock, no commit version and one of these actions:
+    /// - `LockNotExistDoNothing`: the stated primary holds neither a lock nor a record;
+    /// - `TtlExpirePessimisticRollback`: TiKV only unlocked the expired pessimistic primary.
+    ///
+    /// A pessimistic transaction may have moved its primary elsewhere (pingcap/tidb#42937) and
+    /// still be alive, so such an answer only says that the encountered lock is stale.
+    pub fn is_determined(&self) -> bool {
+        match self.kind {
+            TransactionStatusKind::Committed(..) => true,
+            TransactionStatusKind::RolledBack => matches!(
                 self.action,
                 kvrpcpb::Action::NoAction
                     | kvrpcpb::Action::LockNotExistRollback
                     | kvrpcpb::Action::TtlExpireRollback
             ),
-            _ => false,
+            TransactionStatusKind::Locked(..) => false,
         }
+    }
+
+    // Only determined states are cacheable. A Locked result is not final even when its TTL
+    // expired: async-commit recovery still has to inspect every secondary, and force-sync
+    // fallback must be able to issue a fresh CheckTxnStatus request. An undetermined rollback
+    // is not final either: another lock of the same transaction, e.g. a prewrite lock naming
+    // the real primary, must be checked afresh rather than rolled back on the strength of a
+    // stale pessimistic lock.
+    pub fn is_cacheable(&self) -> bool {
+        self.is_determined()
     }
 }
 
+/// The status told by the `commit_version`, `lock_ttl` and `lock_info` fields of a
+/// `CheckTxnStatusResponse`. `RolledBack` only means "no lock and no commit version": whether
+/// the transaction is really rolled back also depends on the response's `action`, see
+/// [`TransactionStatus::is_determined`].
 impl From<(u64, u64, Option<kvrpcpb::LockInfo>)> for TransactionStatusKind {
     fn from((ts, ttl, info): (u64, u64, Option<kvrpcpb::LockInfo>)) -> TransactionStatusKind {
         match (ts, ttl, info) {
@@ -797,45 +829,119 @@ impl KvRequest for kvrpcpb::CheckSecondaryLocksRequest {
 
 shardable_keys!(kvrpcpb::CheckSecondaryLocksRequest);
 
-impl Merge<kvrpcpb::CheckSecondaryLocksResponse> for Collect {
+/// Collects the per-region responses of a sharded `CheckSecondaryLocks` request for the
+/// transaction `start_version` — client-go's `asyncResolveData` fed by `addKeys`.
+#[derive(Clone, Debug)]
+pub struct CollectSecondaryLocks {
+    pub start_version: u64,
+}
+
+/// Merge the per-region responses of a sharded `CheckSecondaryLocks` request. Each shard
+/// (`Vec<Vec<u8>>`) is the list of secondary keys sent to one region; pairing every response
+/// with its own key list is what makes missing-lock detection possible — TiKV only returns
+/// the locks it found, never the keys that no longer hold one.
+impl Merge<ResponseWithShard<kvrpcpb::CheckSecondaryLocksResponse, Vec<Vec<u8>>>>
+    for CollectSecondaryLocks
+{
     type Out = SecondaryLocksStatus;
 
-    fn merge(&self, input: Vec<Result<kvrpcpb::CheckSecondaryLocksResponse>>) -> Result<Self::Out> {
+    fn merge(
+        &self,
+        input: Vec<Result<ResponseWithShard<kvrpcpb::CheckSecondaryLocksResponse, Vec<Vec<u8>>>>>,
+    ) -> Result<Self::Out> {
         let mut out = SecondaryLocksStatus {
             commit_ts: None,
             min_commit_ts: 0,
             fallback_2pc: false,
         };
+
         for resp in input {
-            let resp = resp?;
-            for lock in resp.locks.into_iter() {
+            let ResponseWithShard(resp, requested_keys) = resp?;
+            if resp.locks.len() > requested_keys.len() {
+                return Err(Error::ProtocolViolation {
+                    message: format!(
+                        "CheckSecondaryLocks returned {} locks for {} requested keys",
+                        resp.locks.len(),
+                        requested_keys.len()
+                    ),
+                });
+            }
+            for lock in &resp.locks {
+                if lock.lock_version != self.start_version {
+                    return Err(Error::ProtocolViolation {
+                        message: format!(
+                            "CheckSecondaryLocks returned a lock of transaction {} while checking transaction {}",
+                            lock.lock_version, self.start_version
+                        ),
+                    });
+                }
                 if !lock.use_async_commit {
                     out.fallback_2pc = true;
-                    return Ok(out);
                 }
                 out.min_commit_ts = cmp::max(out.min_commit_ts, lock.min_commit_ts);
             }
-            out.commit_ts = match (
-                out.commit_ts.take(),
-                Timestamp::try_from_version(resp.commit_ts),
-            ) {
-                (Some(a), Some(b)) => {
-                    assert_eq!(a, b);
-                    Some(a)
+
+            // TiKV checks the requested keys one by one and stops at the first key that no
+            // longer holds a lock of this transaction, making the transaction's fate durable
+            // on the way: unless that key is already committed, a protected rollback is
+            // written for it. The decision is reported through `commit_ts` — the commit TS,
+            // or zero for a rollback — and the returned locks then no longer cover every
+            // requested key. A short lock list therefore means the transaction is decided.
+            if resp.locks.len() < requested_keys.len() {
+                if out.commit_ts.is_some_and(|ts| ts != resp.commit_ts) {
+                    return Err(Error::ProtocolViolation {
+                        message: format!(
+                            "CheckSecondaryLocks reported conflicting commit TS ({:?} and {}) for one transaction",
+                            out.commit_ts,
+                            resp.commit_ts
+                        ),
+                    });
                 }
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+                out.commit_ts = Some(resp.commit_ts);
+            }
         }
+
         Ok(out)
     }
 }
 
+/// The aggregated outcome of `CheckSecondaryLocks` over the secondary keys of an
+/// async-commit transaction.
 pub struct SecondaryLocksStatus {
-    pub commit_ts: Option<Timestamp>,
+    /// A missing lock's durable decision: `Some(0)` for rollback, `Some(ts)` for commit.
+    /// `None` means every requested lock is still present.
+    pub commit_ts: Option<u64>,
+    /// The maximum `min_commit_ts` across the locks that are still alive.
     pub min_commit_ts: u64,
+    /// True when a surviving lock fell back from async commit to 2PC: the transaction's
+    /// fate then belongs to its primary lock, not to the secondaries.
     pub fallback_2pc: bool,
+}
+
+impl SecondaryLocksStatus {
+    /// The version this transaction must be resolved with: a positive commit version to
+    /// commit, or zero to roll back — the same encoding `TxnInfo.status` uses on the wire.
+    ///
+    /// While every lock is still alive the transaction is committable, and the commit
+    /// version is the maximum `min_commit_ts` across the primary and all secondary locks —
+    /// exactly the value the transaction's own committer would compute. Once a lock is
+    /// missing, TiKV has already made the decision durable and `commit_ts` carries it.
+    ///
+    /// Returns an error when TiKV reports a commit TS below a surviving lock's
+    /// `min_commit_ts`: every lock promised its readers no commit below that point.
+    pub fn resolved_commit_version(&self, primary_min_commit_ts: u64) -> Result<u64> {
+        let min_commit_ts = cmp::max(primary_min_commit_ts, self.min_commit_ts);
+        let commit_version = self.commit_ts.unwrap_or(min_commit_ts);
+        if commit_version != 0 && commit_version < min_commit_ts {
+            return Err(Error::ProtocolViolation {
+                message: format!(
+                    "CheckSecondaryLocks reported commit TS {} below a surviving lock's min_commit_ts {}",
+                    commit_version, min_commit_ts
+                ),
+            });
+        }
+        Ok(commit_version)
+    }
 }
 
 pair_locks!(kvrpcpb::BatchGetResponse);
