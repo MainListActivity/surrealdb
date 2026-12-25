@@ -80,8 +80,9 @@ def index_check(run, table, index, cols, unique):
     same = " AND ".join(f"{path(c)} = $v.c{i}" for i, c in enumerate(cols))
     for at in range(0, len(keys), LOOKUPS):
         part = keys[at:at + LOOKUPS]
-        got = run("".join(f"LET $v = (SELECT {pick} FROM ONLY {lit(ids[0])}); SELECT VALUE id FROM {q(table)} WITH INDEX {q(index)} WHERE {same};" for ids in part))
-        suspects += [ids[0] for n, ids in enumerate(part) if sorted(got[2 * n + 1]) != sorted(ids)]
+        got = [r for r in run("BEGIN; " + "".join(f"LET $v = (SELECT {pick} FROM ONLY {lit(ids[0])}); SELECT VALUE id FROM {q(table)} WITH INDEX {q(index)} WHERE {same};" for ids in part) + " COMMIT;") if isinstance(r, list)]
+        if len(got) != len(part): raise RuntimeError("索引查询的结果条数不对")
+        suspects += [ids[0] for ids, found in zip(part, got) if sorted(found) != sorted(ids)]
     # 整个索引从头读一遍，能发现「索引里有、表里没有」的行；数据库不肯用索引读的就没有这一步。
     first = path(cols[0])
     whole = f"SELECT VALUE id FROM {q(table)} WITH INDEX {q(index)} WHERE {first} >= NONE"
