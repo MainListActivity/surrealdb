@@ -1,7 +1,7 @@
 name: Temporary lock wait check
 on:
   push:
-    branches: [test/agg-20261225]
+    branches: [test/guard-20261225]
 permissions:
   contents: read
   actions: read
@@ -13,15 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {bin: v6, tiny: 'no', what: '5000 22000 -'}
-          - {bin: v6, tiny: 'no', what: '5000 350000 -'}
-          - {bin: v6, tiny: 'no', what: '77000 29000 -'}
-          - {bin: v7, tiny: 'no', what: '5000 22000 -'}
-          - {bin: v7, tiny: 'no', what: '5000 350000 -'}
-          - {bin: v7, tiny: 'no', what: '77000 29000 -'}
-          - {bin: v7, tiny: 'no', what: '5000 350000 3g'}
-          - {bin: v7, tiny: 'no', what: '77000 29000 3g'}
-          - {bin: v7, tiny: 'yes', what: '77000 29000 -'}
+          - {bin: v7, tiny: 'no', what: '7g 10g 3'}
+          - {bin: v7, tiny: 'no', what: '7g 10g 3', rep: 2}
+          - {bin: v7, tiny: 'no', what: '- 10g 1'}
+          - {bin: v6, tiny: 'no', what: '- 6g 1'}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
@@ -37,7 +32,6 @@ jobs:
       - run: |
           sed -i 's/^\([[:space:]]*\)\[raftstore\]$/&\nraft-entry-max-size = "32MB"\nsplit-region-check-tick-interval = "1s"/' scripts/native-quota/disposable_tikv_ci.sh
           [ '${{ matrix.tiny }}' != yes ] || sed -i 's/^\[storage\]$/[coprocessor]\nregion-max-size = "2MB"\nregion-split-size = "1MB"\nregion-max-keys = 4000\nregion-split-keys = 2000\n[storage]/' scripts/native-quota/disposable_tikv_ci.sh
-          sed -i 's/^memory-usage-limit = "768MB"/memory-usage-limit = "2GB"/' scripts/native-quota/disposable_tikv_ci.sh
           bash scripts/native-quota/disposable_tikv_ci.sh start
       - env:
           SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216"
@@ -45,6 +39,6 @@ jobs:
           SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216"
           SURREAL_TIKV_ASYNC_COMMIT: "false"
           SURREAL_QUOTA_WRITE_FENCE_DRAIN: "true"
-        run: python3 -B scripts/drain-evidence/agg.py "$RUNNER_TEMP/${{ matrix.bin }}/surreal" ${{ matrix.what }}
+        run: python3 -B scripts/drain-evidence/guard.py "$RUNNER_TEMP/${{ matrix.bin }}/surreal" ${{ matrix.what }}
       - if: always()
         run: bash scripts/native-quota/disposable_tikv_ci.sh stop
