@@ -173,7 +173,7 @@ for lap in range(ROUNDS):
     if lap % 5 == 4:
         with lock:
             b.out("so-far", lap=lap + 1, ok=sum(o == "ok" for _, o in state.values()), kinds=dict(why), **machine())
-time.sleep(15); halt.set(); [x.join(180) for x in threads]; time.sleep(25)
+time.sleep(6); halt.set(); [x.join(180) for x in threads]
 
 
 longest = [0.0]
@@ -222,24 +222,63 @@ def snapshot(srv):
     return have, gap, r[2 * len(ALL)], r[2 * len(ALL) + 1]
 
 
-earlier = None
-for look in range(5):
-    have, gap, ledger, ctr = snapshot(servers[look % 3]); applied = {x[0] for x in ledger}; seen = {}
+def one_by_one(srv):
+    """the earlier way: each table in its own query, one after another"""
+    have = {}
+    for x in ALL:
+        got = {}
+        for g in read(srv, f"SELECT VALUE g FROM {x} WITH NOINDEX;"): got[g] = got.get(g, 0) + 1
+        have[x] = got
+    ledger = read(srv, "SELECT VALUE [<string>record::id(id), c] FROM inc;")
+    gap = sum(read(srv, f"SELECT VALUE count FROM ONLY (SELECT count() FROM {x} WITH INDEX w WHERE w >= 0 GROUP ALL);") != sum(have[x].values()) for x in ALL if have[x])
+    return have, gap, ledger, read(srv, "SELECT VALUE [record::id(id), n] FROM ctr;")
+
+
+def locks():
+    out = subprocess.run(f"docker exec {b.STORES[0]} /tikv-ctl --host 127.0.0.1:20160 scan --from z --to zz --limit 20000000 --show-cf lock", shell=True, capture_output=True, text=True, errors="replace")
+    return -1 if "ilure" in out.stderr else sum("lock cf value" in l for l in out.stdout.splitlines())
+
+
+def judge(look, how, got):
+    have, gap, ledger, ctr = got; applied = {x[0] for x in ledger}; bad = {}; seen = {}; sums = {}
     for shape in ("three", "big", "count"):
         size = {"three": 1, "big": 30, "count": 1}[shape]; tables = SHAPES.get(shape, ())
         cnt = lambda g: [int(g in applied)] if shape == "count" else [have[t].get(g, 0) for t in tables]
-        group = {k: [g for g, (s, o) in state.items() if s == shape and o == k] for k in ("ok", "open", "refused", "replayed")}
-        partial = [g for k in group for g in group[k] if any(cnt(g)) and any(x != size for x in cnt(g))]
-        seen |= {g: shape for k in ("open", "refused") for g in group[k] if any(cnt(g))}
-        b.out("total", look=look, label=LABEL, fault=FAULT, shape=shape, rounds=ROUNDS, acknowledged=len(group["ok"]), acknowledged_missing=sum(any(x != size for x in cnt(g)) for g in group["ok"]),
-              refused=len(group["refused"]), refused_but_present=sum(any(cnt(g)) for g in group["refused"]), open=len(group["open"]), open_present=sum(any(cnt(g)) for g in group["open"]),
-              partial=len(partial), detail=[[g, state[g][1], cnt(g)] for g in partial[:6]])
+        mine = {g: o for g, (s, o) in list(state.items()) if s == shape}
+        for g, o in mine.items():
+            c = cnt(g)
+            if any(c) and any(x != size for x in c): bad[g] = [shape, o, c]
+            if o == "ok" and any(x != size for x in c): bad[g] = [shape, "已确认却缺失", c]
+            if o == "refused" and any(c): bad[g] = [shape, "已拒绝却存在", c]
+            if o == "open" and any(c): seen[g] = c
+        sums[shape] = {k: sum(o == k for o in mine.values()) for k in ("ok", "open", "refused", "replayed")}
     drift = {str(c): [n, sum(x[1] == int(str(c)) for x in ledger)] for c, n in ctr}
-    late = [] if earlier is None else [[g, s, state[g][1]] for g, s in seen.items() if g not in earlier]; gone = [] if earlier is None else [g for g in earlier if g not in seen]
-    b.out("counters", look=look, equal=all(x == y for x, y in drift.values()), pairs=drift, index_gap=gap, appeared_since_last_look=len(late), which=late[:5], vanished=len(gone), longest_read_seconds=round(longest[0], 1), at=round(time.monotonic() - t0))
-    earlier = seen
-    if look < 4: time.sleep((5, 20, 40, 60)[look])
+    ok = not bad and not gap and all(x == y for x, y in drift.values())
+    b.out("核对", 次=look, 读法=how, 一致=ok, 异常笔数=len(bad), 索引不符=gap, 累加=drift, 笔数=sums, 没收到结果却已生效=len(seen), 细节=[[g, *v] for g, v in bad.items()][:8], 秒=round(time.monotonic() - t0))
+    return ok, bad, seen
+
+
+suspects, previous, real = {}, None, False
+for look, pause in enumerate((0, 2, 5, 10, 20, 40, 60)):
+    time.sleep(pause); box = {}
+    pair = [threading.Thread(target=lambda: box.update(old=one_by_one(servers[look % 3]))), threading.Thread(target=lambda: box.update(new=snapshot(servers[(look + 1) % 3])))]
+    [x.start() for x in pair]; [x.join() for x in pair]
+    _, bad, _ = judge(look, "逐表先后读", box["old"]); suspects |= bad
+    ok, bad, seen = judge(look, "同一事务读", box["new"]); real |= not ok; suspects |= bad
+    if previous is not None: b.out("两次之间", 次=look, 新落定=sum(g not in previous for g in seen), 消失=sum(g not in seen for g in previous), 剩余锁=locks())
+    previous = seen
+[s.stop() for s in servers]
+import os as _os
+_os.environ.update(SURREAL_TIKV_LOCK_CLEANUP_INTERVAL="5s", SURREAL_TIKV_GC_LIFETIME="5s")
+last = b.Server(f"{LABEL}-last"); servers[:] = [last]; end = time.time() + 300
+while (left := locks()) and time.time() < end: time.sleep(4)
+b.out("锁已清", 剩余锁=left)
+final = snapshot(last); ok_new, bad_new, seen = judge(99, "最终 同一事务读", final); ok_old, bad_old, _ = judge(99, "最终 逐表先后读", one_by_one(last)); suspects |= bad_new
+have, _, ledger, _ = final; applied = {x[0] for x in ledger}
+b.out("曾经异常的写入最终怎样", 明细=[[g, v[0], v[1], "全部生效" if (g in applied if v[0] == "count" else all(have[t].get(g, 0) == {"three": 1, "big": 30}[v[0]] for t in SHAPES[v[0]])) else "全部没有" if not (g in applied or any(have[t].get(g) for t in ALL)) else "只有一部分"] for g, v in suspects.items()][:40])
+b.out("结论", 同一事务读出现过异常=real, 最终一致=ok_new and ok_old and left == 0)
 b.out("answers", peak_rss_mb=top[0], kinds=why, attempts={str(k): v for k, v in sorted(tries.items())}, slowest_seconds=round(slowest[0], 1))
 for k, v in sorted(samples.items(), key=lambda x: -x[1][0])[:14]:
     b.out("sample", kind=k[:60], n=v[0], text=v[1])
 [s.stop() for s in servers]
+raise SystemExit(0 if ok_new and ok_old and left == 0 and not real else 9)
