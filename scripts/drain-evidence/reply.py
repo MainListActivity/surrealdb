@@ -92,7 +92,7 @@ def look(g):
     raise SystemExit("unreadable " + str(r)[:400])
 
 
-bad = 0; sums = {}
+bad = 0; sums = {}; waits = {}; reads = {}
 for mode in ("answer lost", "store silent", "never arrives"):
     for n in range(ROUNDS):
         g = uuid.uuid4().hex
@@ -100,15 +100,29 @@ for mode in ("answer lost", "store silent", "never arrives"):
         t = time.monotonic(); r = write(g); took = round(time.monotonic() - t, 1)
         with lock: plan.update(mode=None); info = json.loads(json.dumps(seen))
         err = next((str(x["result"]) for x in r if x["status"] != "OK" and "not executed" not in str(x["result"])), "OK")
-        now = look(g); rows = now[:7]; torn = len(set(rows)) > 1 or now[7] != now[8]
+        t = time.monotonic(); tries = 0
+        while any(x["status"] != "OK" for x in db.sql("UPDATE ctr:0 SET n += 0 RETURN NONE;", check=False)): tries += 1; time.sleep(.05)
+        others = round(time.monotonic() - t, 2); waits.setdefault(mode, []).append(others)
+        t = time.monotonic(); now = look(g); reads.setdefault(mode, []).append(round(time.monotonic() - t, 2)); rows = now[:7]; torn = len(set(rows)) > 1 or now[7] != now[8]
         told[g] = (mode, rows)
         kind = "只生效一部分" if len(set(rows)) > 1 or torn else "全部生效" if rows[0] else "全部没有"
         sums.setdefault(mode, {}); sums[mode][kind] = sums[mode].get(kind, 0) + 1; bad += torn
         if n < 4 or torn and n < 8: out("round", mode=mode, n=n, told=err[:200], seconds=took, a_b_c_rows_and_index_inc=rows, counter=now[7], ledger=now[8], what=kind, **info)
         if torn: db.sql("UPDATE ctr:0 SET n = array::len((SELECT VALUE id FROM inc)) RETURN NONE;")
+with lock: plan.update(mode=None)
+clash = []
+for n in range(60):
+    g = uuid.uuid4().hex; got = []
+    def one(): s = time.monotonic(); r = write(g); got.append((round(time.monotonic() - s, 3), next((str(x["result"])[:60] for x in r if x["status"] != "OK" and "not executed" not in str(x["result"])), "OK")))
+    pair = [threading.Thread(target=one) for _ in range(4)]; [x.start() for x in pair]; [x.join() for x in pair]
+    clash += got; rows = look(g)[:7]
+    if len(set(rows)) > 1: bad += 1; out("clash torn", rows=rows)
+kinds = {}
+for s, k in clash: kinds.setdefault(k, []).append(s)
+out("clash", n=60, seconds={k: {"n": len(v), "median": sorted(v)[len(v) // 2], "max": max(v)} for k, v in kinds.items()})
 time.sleep(100)
 later = {}
 for g, (mode, rows) in told.items():
     r = look(g)[:7]; k = f"{mode}: " + ("仍只有一部分" if len(set(r)) > 1 else "一致") + ("" if r == rows else "（与当时不同）"); later[k] = later.get(k, 0) + 1
-out("total", label=LABEL, rounds_each=ROUNDS, result=sums, after_100_seconds=later, regions=regions())
+out("total", label=LABEL, rounds_each=ROUNDS, result=sums, next_writer_seconds={k: [sorted(v)[len(v) // 2], max(v)] for k, v in waits.items()}, next_reader_seconds={k: [sorted(v)[len(v) // 2], max(v)] for k, v in reads.items()}, after_100_seconds=later, regions=regions())
 db.stop(); os._exit(0 if not bad else 9)

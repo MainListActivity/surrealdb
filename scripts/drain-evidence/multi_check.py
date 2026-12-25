@@ -16,6 +16,8 @@ import blackbox as b
 BIN, LABEL, ROUNDS, FAULT = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 b.BINARY = BIN
 HEAD = {"Authorization": b.AUTH, "Accept": "application/json", **b.SCOPE}
+if FAULT.startswith("mute"):
+    import proxy
 SHAPES = {"three": ("a", "b", "c"), "big": ("d", "e")}
 COUNTERS = 4
 servers, gate = [b.Server(f"{LABEL}-{i}") for i in range(3)], threading.Lock()
@@ -153,6 +155,11 @@ def kill_server():
         servers[i] = fresh
 
 
+def mute():
+    """one store applies half of what it is asked and answers nothing for a while"""
+    n = random.randrange(3); proxy.muted[n] = time.time() + random.uniform(1.5, 5); time.sleep(5)
+
+
 def kill_store():
     store = random.choice(b.STORES)
     subprocess.run(["docker", "kill", "-s", "KILL", store], check=True, stdout=subprocess.DEVNULL)
@@ -167,7 +174,7 @@ with lock:
     b.out("before-faults", ok={s: sum(x == [s, "ok"] for x in state.values()) for s in ("three", "big", "count")}, kinds=dict(why), **machine())
 for lap in range(ROUNDS):
     time.sleep(random.uniform(3, 6))
-    jobs = [threading.Thread(target=f) for f in {"server": [kill_server], "store": [kill_store], "both": [kill_store, kill_server], "none": []}[FAULT]]
+    jobs = [threading.Thread(target=f) for f in {"server": [kill_server], "store": [kill_store], "both": [kill_store, kill_server], "mute": [mute, mute], "mute-kill": [mute, kill_server], "none": []}[FAULT]]
     [j.start() for j in jobs]; [j.join() for j in jobs]
     time.sleep(6)
     if lap % 5 == 4:
