@@ -1,7 +1,7 @@
 name: Temporary lock wait check
 on:
   push:
-    branches: [test/take-20261225]
+    branches: [test/clean-20261225]
 permissions:
   contents: read
   actions: read
@@ -15,7 +15,7 @@ jobs:
         bin: [v7]
         ac: ['false']
         tiny: ['yes']
-        what: ['clean.py v7 20 v6', 'takeover.py v7 v6 20', 'takeover.py v6 v7 10']
+        what: ['clean.py v7 24 v6']
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
