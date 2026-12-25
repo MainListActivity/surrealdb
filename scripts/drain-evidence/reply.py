@@ -129,7 +129,7 @@ import subprocess, datetime
 open("/tmp/n.netrc", "w").write("machine 127.0.0.1 login root password fixture\n"); os.chmod("/tmp/n.netrc", 0o600)
 broken_index = sum(len(set(r[2 * i:2 * i + 2])) > 1 for g, (m, _) in told.items() for r in [look(g)] for i in range(3))
 out("expected", rows_whose_index_differs=broken_index)
-db.sql("DEFINE FIELD at ON c TYPE option<datetime>; DEFINE FIELD to ON c TYPE option<record<a>>; UPDATE c SET at = time::now(), to = a:gone WHERE g = 'fill' LIMIT 1;", check=False)
+db.sql("""DEFINE FIELD noted_at ON c TYPE option<datetime>; DEFINE FIELD source ON c TYPE option<record<a>>; LET $i = (SELECT VALUE id FROM c WHERE g = 'fill' LIMIT 1); UPDATE $i SET noted_at = time::now(), source = a:gone;""")
 now = datetime.datetime.now(datetime.timezone.utc)
 r = subprocess.run([sys.executable, "scripts/drain-evidence/check.py", str(db.port), "--list", "60", "--window", (now - datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ") + "/" + (now + datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")], capture_output=True, text=True, env={**os.environ, "NETRC": "/tmp/n.netrc"})
 print(r.stdout, r.stderr[-1500:], "exit", r.returncode, flush=True)
