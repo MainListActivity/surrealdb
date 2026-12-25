@@ -1,7 +1,7 @@
 name: Temporary lock wait check
 on:
   push:
-    branches: [test/fix-20261225]
+    branches: [test/fixb-20261225]
 permissions:
   contents: read
   actions: read
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{fault: reply, n: 20, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: reply, n: 20, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 3}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 4}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 5}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 6}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 7}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 8}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 9}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 10}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 11}, {fault: both, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 12}, {fault: both, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: both, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: mute, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: mute, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: mute, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 3}, {fault: mute, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: mute, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: mute-kill, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: mute-kill, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}]
+        include: [{fault: reply, n: 20, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: reply, n: 20, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: mute, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: mute, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: mute, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 3}, {fault: mute, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: mute, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 2}, {fault: mute-kill, n: 40, tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}, {fault: mute-kill, n: 40, tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', rep: 1}]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
@@ -29,7 +29,7 @@ jobs:
           sed -i '/tikv-$i"/s/docker run --rm -d/docker run -d/' scripts/native-quota/disposable_tikv_ci.sh
           grep -n 'docker run' scripts/native-quota/disposable_tikv_ci.sh
           sed -i 's/^memory-usage-limit = "768MB"/memory-usage-limit = "${{ matrix.mem }}"/' scripts/native-quota/disposable_tikv_ci.sh; sed -n '/cat >/,/^EOF/p' scripts/native-quota/disposable_tikv_ci.sh
-          case '${{ matrix.fault }}' in planned|both) true;; *) false;; esac || sed -i 's/127.0.0.1:2016\([0-2]\):2016/127.0.0.1:3016\1:2016/g' scripts/native-quota/disposable_tikv_ci.sh; grep -n '2016[0-2]:' scripts/native-quota/disposable_tikv_ci.sh
+          case '${{ matrix.fault }}' in planned|both) true;; *) false;; esac || sed -i 's/127.0.0.1:2016\([0-2]\):2016/127.0.0.1:3016\1:2016/g' scripts/native-quota/disposable_tikv_ci.sh; grep -n '2016[0-2]' scripts/native-quota/disposable_tikv_ci.sh
           python3 -m venv "$RUNNER_TEMP/venv"; "$RUNNER_TEMP/venv/bin/pip" -q install grpcio==1.76.0
           bash scripts/native-quota/disposable_tikv_ci.sh start
       - env:
