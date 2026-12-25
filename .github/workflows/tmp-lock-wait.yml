@@ -1,7 +1,7 @@
 name: Temporary lock wait check
 on:
   push:
-    branches: [test/agg-20261225]
+    branches: [test/aggb-20261225]
 permissions:
   contents: read
   actions: read
@@ -13,15 +13,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {bin: v6, tiny: 'no', what: '5000 22000 -'}
-          - {bin: v6, tiny: 'no', what: '5000 350000 -'}
-          - {bin: v6, tiny: 'no', what: '77000 29000 -'}
-          - {bin: v7, tiny: 'no', what: '5000 22000 -'}
-          - {bin: v7, tiny: 'no', what: '5000 350000 -'}
-          - {bin: v7, tiny: 'no', what: '77000 29000 -'}
-          - {bin: v7, tiny: 'no', what: '5000 350000 3g'}
-          - {bin: v7, tiny: 'no', what: '77000 29000 3g'}
-          - {bin: v7, tiny: 'yes', what: '77000 29000 -'}
+          - {bin: v6, tiny: 'no', dec: '16777216', what: '5000 150000 -'}
+          - {bin: v6, tiny: 'no', dec: '16777216', what: '5000 350000 -'}
+          - {bin: v7, tiny: 'no', dec: '16777216', what: '5000 150000 -'}
+          - {bin: v7, tiny: 'no', dec: '16777216', what: '5000 350000 -'}
+          - {bin: v7, tiny: 'no', dec: '167772160', what: '5000 150000 -'}
+          - {bin: v7, tiny: 'no', dec: '167772160', what: '5000 350000 -'}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
@@ -41,7 +38,7 @@ jobs:
           bash scripts/native-quota/disposable_tikv_ci.sh start
       - env:
           SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216"
-          SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: "16777216"
+          SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: "${{ matrix.dec }}"
           SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216"
           SURREAL_TIKV_ASYNC_COMMIT: "false"
           SURREAL_QUOTA_WRITE_FENCE_DRAIN: "true"

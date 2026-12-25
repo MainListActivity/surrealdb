@@ -56,7 +56,7 @@ def run(name, sql, n):
             other[0] += 1; other[2] = max(other[2], time.time() - t); time.sleep(.2)
     def one():
         t = time.time()
-        try: r = s.q(sql, 120); r = r[0]; ans = "OK" if r["status"] == "OK" else str(r["result"])[:150]
+        try: r = s.q(sql, 120); r = r[0] if isinstance(r, list) else {"status": "ERR", "result": r.get("information") or r.get("description") or r}; ans = "OK" if r["status"] == "OK" else str(r["result"])[:260]
         except Exception as e: ans = type(e).__name__
         res.append([ans, round(time.time() - t, 1)])
     w = [threading.Thread(target=watch), threading.Thread(target=neighbour)]; [x.start() for x in w]
