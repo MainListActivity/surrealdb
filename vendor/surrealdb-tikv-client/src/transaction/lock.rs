@@ -710,7 +710,7 @@ impl LockResolver {
                 .await
             {
                 Ok(status) => return Ok(status),
-                Err(Error::TxnNotFound(txn_not_found)) => {
+                Err(Error::TxnNotFound(_)) => {
                     let current = pd_client.clone().get_timestamp().await?;
                     if lock_until_expired_ms(lock.lock_version, lock.lock_ttl, current) <= 0 {
                         warn!(
@@ -732,7 +732,9 @@ impl LockResolver {
                         sleep(duration).await;
                         continue;
                     }
-                    return Err(Error::TxnNotFound(txn_not_found));
+                    // Upstream returns `TxnNotFound`. The primary is still being prewritten, so to
+                    // the caller this is a lock it gave up waiting for, as with any live lock.
+                    return Err(Error::ResolveLockError(vec![lock.clone()]));
                 }
                 Err(err) => return Err(err),
             }
