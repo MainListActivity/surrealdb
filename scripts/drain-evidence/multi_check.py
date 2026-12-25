@@ -198,27 +198,47 @@ def read(srv, text):
 
 
 b.out("after-faults", **machine())
-have = {}
-for s, tables in SHAPES.items():
-    for t in tables:
+ALL = [x for s in SHAPES.values() for x in s]
+
+
+def snapshot(srv):
+    """every table, every index and both counters, read inside one transaction, so they describe one instant"""
+    text = "BEGIN;" + "".join(f"RETURN (SELECT VALUE [g, <string>record::id(id)] FROM {t} WITH NOINDEX); RETURN (SELECT VALUE k FROM {t} WITH INDEX w WHERE w >= 0);" for t in ALL) \
+        + "RETURN (SELECT VALUE [<string>record::id(id), c] FROM inc); RETURN (SELECT VALUE [record::id(id), n] FROM ctr); COMMIT;"
+    began = time.monotonic()
+    while True:
+        try:
+            r = srv.sql(text, check=False, timeout=90); assert all(x["status"] == "OK" for x in r), [str(x["result"])[:160] for x in r if x["status"] != "OK"][:2]
+            r = [x["result"] for x in r if x["result"] is not None]; longest[0] = max(longest[0], time.monotonic() - began); break
+        except Exception as e:
+            b.out("read-again", after=round(time.monotonic() - began), why=repr(e)[:300], stores=stores())
+            if time.monotonic() - began > 420: raise SystemExit("still unreadable")
+            time.sleep(3)
+    have = {}; gap = 0
+    for n, t in enumerate(ALL):
         got = {}
-        for g in read(servers[0], f"SELECT VALUE g FROM {t} WITH NOINDEX;"):
-            got[g] = got.get(g, 0) + 1
-        have[t] = got
-ledger = read(servers[1], "SELECT VALUE [<string>record::id(id), c] FROM inc;")
-applied = {x[0] for x in ledger}
-index_gap = sum(read(srv, f"SELECT VALUE count FROM ONLY (SELECT count() FROM {t} WITH INDEX w WHERE w >= 0 GROUP ALL);") != sum(have[t].values()) for srv in servers for t in have)
-for shape in ("three", "big", "count"):
-    size = {"three": 1, "big": 30, "count": 1}[shape]
-    tables = SHAPES.get(shape, ("inc",))
-    part = lambda g: [g in applied] if shape == "count" else [have[t].get(g, 0) == size for t in tables]
-    some = lambda g: any(part(g)) or (shape != "count" and any(have[t].get(g) for t in tables))
-    group = {k: [g for g, (s, o) in state.items() if s == shape and o == k] for k in ("ok", "open", "refused", "replayed")}
-    b.out("total", label=LABEL, fault=FAULT, shape=shape, rounds=ROUNDS, acknowledged=len(group["ok"]),
-          acknowledged_missing=sum(not all(part(g)) for g in group["ok"]), refused=len(group["refused"]), refused_but_present=sum(some(g) for g in group["refused"]),
-          retried_after_applied=len(group["replayed"]), open=len(group["open"]), open_partial=sum(some(g) and not all(part(g)) for g in group["open"]))
-drift = {c: [n, sum(x[1] == c for x in ledger)] for c, n in ((int(str(r[0])), r[1]) for r in read(servers[2], "SELECT VALUE [record::id(id), n] FROM ctr;"))}
-b.out("counters", equal=all(x == y for x, y in drift.values()), pairs=drift, index_gap=index_gap, longest_read_seconds=round(longest[0], 1))
+        for g, _ in r[2 * n]: got[g] = got.get(g, 0) + 1
+        have[t] = got; gap += len(r[2 * n]) != len(r[2 * n + 1])
+    return have, gap, r[2 * len(ALL)], r[2 * len(ALL) + 1]
+
+
+earlier = None
+for look in range(5):
+    have, gap, ledger, ctr = snapshot(servers[look % 3]); applied = {x[0] for x in ledger}; seen = {}
+    for shape in ("three", "big", "count"):
+        size = {"three": 1, "big": 30, "count": 1}[shape]; tables = SHAPES.get(shape, ())
+        cnt = lambda g: [int(g in applied)] if shape == "count" else [have[t].get(g, 0) for t in tables]
+        group = {k: [g for g, (s, o) in state.items() if s == shape and o == k] for k in ("ok", "open", "refused", "replayed")}
+        partial = [g for k in group for g in group[k] if any(cnt(g)) and any(x != size for x in cnt(g))]
+        seen |= {g: shape for k in ("open", "refused") for g in group[k] if any(cnt(g))}
+        b.out("total", look=look, label=LABEL, fault=FAULT, shape=shape, rounds=ROUNDS, acknowledged=len(group["ok"]), acknowledged_missing=sum(any(x != size for x in cnt(g)) for g in group["ok"]),
+              refused=len(group["refused"]), refused_but_present=sum(any(cnt(g)) for g in group["refused"]), open=len(group["open"]), open_present=sum(any(cnt(g)) for g in group["open"]),
+              partial=len(partial), detail=[[g, state[g][1], cnt(g)] for g in partial[:6]])
+    drift = {str(c): [n, sum(x[1] == int(str(c)) for x in ledger)] for c, n in ctr}
+    late = [] if earlier is None else [[g, s, state[g][1]] for g, s in seen.items() if g not in earlier]; gone = [] if earlier is None else [g for g in earlier if g not in seen]
+    b.out("counters", look=look, equal=all(x == y for x, y in drift.values()), pairs=drift, index_gap=gap, appeared_since_last_look=len(late), which=late[:5], vanished=len(gone), longest_read_seconds=round(longest[0], 1), at=round(time.monotonic() - t0))
+    earlier = seen
+    if look < 4: time.sleep((5, 20, 40, 60)[look])
 b.out("answers", peak_rss_mb=top[0], kinds=why, attempts={str(k): v for k, v in sorted(tries.items())}, slowest_seconds=round(slowest[0], 1))
 for k, v in sorted(samples.items(), key=lambda x: -x[1][0])[:14]:
     b.out("sample", kind=k[:60], n=v[0], text=v[1])
