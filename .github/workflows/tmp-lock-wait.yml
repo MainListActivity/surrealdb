@@ -1,7 +1,7 @@
 name: Temporary lock wait check
 on:
   push:
-    branches: [test/both-20261225]
+    branches: [test/reply-20261225]
 permissions:
   contents: read
   actions: read
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{fault: both, n: 40, ac: 'false', tiny: 'yes', mem: '2GB', drain: 'true', bin: new, rep: 1}, {fault: both, n: 40, ac: 'false', tiny: 'yes', mem: '2GB', drain: 'true', bin: new, rep: 2}, {fault: both, n: 40, ac: 'false', tiny: 'yes', mem: '2GB', drain: 'true', bin: new, rep: 3}, {fault: both, n: 40, ac: 'false', tiny: 'yes', mem: '2GB', drain: 'true', bin: new, rep: 4}, {fault: both, n: 40, ac: 'false', tiny: 'yes', mem: '2GB', drain: 'true', bin: new, rep: 5}, {fault: both, n: 40, ac: 'false', tiny: 'no', mem: '2GB', drain: 'true', bin: new, rep: 1}, {fault: both, n: 40, ac: 'false', tiny: 'no', mem: '2GB', drain: 'true', bin: new, rep: 2}, {fault: both, n: 40, ac: 'false', tiny: 'no', mem: '2GB', drain: 'true', bin: new, rep: 3}, {fault: both, n: 40, ac: 'false', tiny: 'no', mem: '2GB', drain: 'true', bin: old, rep: 1}, {fault: both, n: 40, ac: 'false', tiny: 'no', mem: '2GB', drain: 'true', bin: old, rep: 2}, {fault: both, n: 40, ac: 'false', tiny: 'no', mem: '2GB', drain: 'true', bin: old, rep: 3}]
+        include: [{tiny: 'yes', mem: '2GB', bin: old, ac: 'false', drain: 'true', n: 20, fault: reply}, {tiny: 'no', mem: '2GB', bin: old, ac: 'false', drain: 'true', n: 20, fault: reply}, {tiny: 'yes', mem: '2GB', bin: old, ac: 'true', drain: 'true', n: 20, fault: reply}, {tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', n: 20, fault: reply}, {tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', n: 20, fault: reply}, {tiny: 'yes', mem: '2GB', bin: new, ac: 'true', drain: 'true', n: 20, fault: reply}]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
@@ -29,6 +29,8 @@ jobs:
           sed -i '/tikv-$i"/s/docker run --rm -d/docker run -d/' scripts/native-quota/disposable_tikv_ci.sh
           grep -n 'docker run' scripts/native-quota/disposable_tikv_ci.sh
           sed -i 's/^memory-usage-limit = "768MB"/memory-usage-limit = "${{ matrix.mem }}"/' scripts/native-quota/disposable_tikv_ci.sh; sed -n '/cat >/,/^EOF/p' scripts/native-quota/disposable_tikv_ci.sh
+          sed -i 's/127.0.0.1:2016\([0-2]\):2016/127.0.0.1:3016\1:2016/g' scripts/native-quota/disposable_tikv_ci.sh; grep -n 3016 scripts/native-quota/disposable_tikv_ci.sh
+          python3 -m venv "$RUNNER_TEMP/venv"; "$RUNNER_TEMP/venv/bin/pip" -q install grpcio==1.76.0
           bash scripts/native-quota/disposable_tikv_ci.sh start
       - env:
           SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216"
@@ -36,6 +38,7 @@ jobs:
           SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216"
           SURREAL_TIKV_ASYNC_COMMIT: ${{ matrix.ac }}
           SURREAL_QUOTA_WRITE_FENCE_DRAIN: ${{ matrix.drain }}
-        run: python3 -B scripts/drain-evidence/multi_check.py "$RUNNER_TEMP/${{ matrix.bin }}/surreal" ${{ matrix.bin }}-${{ matrix.ac }} ${{ matrix.n }} ${{ matrix.fault }}
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -B scripts/drain-evidence/reply.py "$RUNNER_TEMP/${{ matrix.bin }}/surreal" ${{ matrix.bin }}-${{ matrix.ac }} ${{ matrix.n }}
       - if: always()
         run: bash scripts/native-quota/disposable_tikv_ci.sh stop
