@@ -1,0 +1,29 @@
+name: Temporary client check
+on:
+  push:
+    branches: [test/reply-unit-20261225]
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: { persist-credentials: false }
+      - run: |
+          sudo rm -rf /usr/share/swift /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang llvm libclang-dev pkg-config perl make patch zlib1g-dev libssl-dev protobuf-compiler
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with: { toolchain: "1.95.0", components: "clippy, rustfmt", targets: wasm32-unknown-unknown }
+      - run: |
+          cp -r vendor/surrealdb-tikv-client "$RUNNER_TEMP/client"
+          cd "$RUNNER_TEMP/client" && cargo +1.95.0 test --lib
+          sed -i 's/if commit_attempted \&\& keys.len() > 1/if false \&\& commit_attempted/' src/transaction/transaction.rs
+          grep -c 'if false' src/transaction/transaction.rs
+          if cargo +1.95.0 test --lib rollback_of_the_other_keys > /tmp/without.log 2>&1; then echo "test does not catch it"; exit 1; fi
+          grep -E "panicked|left|right|test result" /tmp/without.log
+      - run: cargo test -p surrealdb-kvs-tikv --lib
+      - run: cargo clippy -p surrealdb-tikv-client -p surrealdb-kvs-tikv --lib --tests -- -D warnings
+      - run: cargo fmt --all --check
