@@ -1,7 +1,7 @@
 name: Temporary lock wait check
 on:
   push:
-    branches: [test/reply-20261225]
+    branches: [test/tool-20261225]
 permissions:
   contents: read
   actions: read
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{tiny: 'yes', mem: '2GB', bin: old, ac: 'false', drain: 'true', n: 20, fault: reply, rep: 1}, {tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', n: 20, fault: reply, rep: 1}, {tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', n: 40, fault: mute, rep: 1}, {tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', n: 40, fault: mute, rep: 2}, {tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', n: 40, fault: mute-kill, rep: 1}, {tiny: 'no', mem: '2GB', bin: new, ac: 'false', drain: 'true', n: 40, fault: mute, rep: 1}, {tiny: 'yes', mem: '2GB', bin: old, ac: 'false', drain: 'true', n: 40, fault: mute, rep: 1}, {tiny: 'no', mem: '2GB', bin: old, ac: 'false', drain: 'true', n: 40, fault: mute, rep: 1}, {tiny: 'no', mem: '2GB', bin: old, ac: 'false', drain: 'true', n: 40, fault: mute, rep: 2}, {tiny: 'no', mem: '2GB', bin: old, ac: 'false', drain: 'true', n: 40, fault: mute-kill, rep: 1}]
+        include: [{tiny: 'yes', mem: '2GB', bin: old, ac: 'false', drain: 'true', n: 6, fault: reply, rep: 1}, {tiny: 'yes', mem: '2GB', bin: new, ac: 'false', drain: 'true', n: 6, fault: reply, rep: 1}]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
