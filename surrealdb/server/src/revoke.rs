@@ -461,14 +461,8 @@ pub(crate) async fn watch(ds: Arc<Datastore>, rpc: Arc<RpcState>, canceller: Can
 			_ = sleep => {
 				// Only fire once at least one heartbeat has committed: before
 				// that the node is still proving it can reach the store at
-				// all, and startup is not evidence of a partition. A drained
-				// node stops its own heartbeat and has no connection left to
-				// close, so its silence is not evidence either.
-				let drained =
-					ds.drain_tracker().coordination(ds.pending_live_deliveries()).is_none();
-				if armed && drained {
-					failsafe = tokio::time::Instant::now() + failsafe_after;
-				} else if armed {
+				// all, and startup is not evidence of a partition.
+				if armed {
 					// Distinguish why no heartbeat has committed. A store that
 					// will not take the probe write is unreachable: every user
 					// operation is failing on its own, queries are refused at

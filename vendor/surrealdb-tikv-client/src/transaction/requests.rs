@@ -213,14 +213,6 @@ impl KvRequest for kvrpcpb::ResolveLockRequest {
     type Response = kvrpcpb::ResolveLockResponse;
 }
 
-pub fn new_cleanup_request(key: Vec<u8>, start_version: u64) -> kvrpcpb::CleanupRequest {
-    let mut req = kvrpcpb::CleanupRequest::default();
-    req.key = key;
-    req.start_version = start_version;
-
-    req
-}
-
 impl KvRequest for kvrpcpb::CleanupRequest {
     type Response = kvrpcpb::CleanupResponse;
 }

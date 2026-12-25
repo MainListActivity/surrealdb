@@ -27,12 +27,9 @@ use surrealdb_kvs::{
 	DestroyRange, DestroyRangeHandle, Key, KeyRange, Maintenance, MaintenanceHandle, Metrics,
 	TransactionBuilder, TransactionType, Val,
 };
-use tikv::backoff::DEFAULT_REGION_BACKOFF;
 pub use tikv::transaction::ScanPath;
 use tikv::transaction::{HeartbeatOption, ResolveLocksOptions};
-use tikv::{
-	Backoff, CheckLevel, Config, RetryOptions, TimestampExt, TransactionClient, TransactionOptions,
-};
+use tikv::{CheckLevel, Config, TimestampExt, TransactionClient, TransactionOptions};
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, instrument, trace, warn};
 
@@ -679,8 +676,7 @@ impl Datastore {
 		let cfg = &self.handle.config;
 		// All transactions are optimistic
 		let mut opt = TransactionOptions::new_optimistic()
-			.heartbeat_option(HeartbeatOption::FixedTime(COMMIT_HEARTBEAT_INTERVAL))
-			.retry_options(lock_wait_options());
+			.heartbeat_option(HeartbeatOption::FixedTime(COMMIT_HEARTBEAT_INTERVAL));
 		// Use async commit to determine transaction state earlier
 		if cfg.async_commit {
 			opt = opt.use_async_commit();
@@ -721,18 +717,6 @@ impl Datastore {
 			}
 			Err(e) => Err(kvs_error(e)),
 		}
-	}
-}
-
-/// How long an operation waits for another transaction's lock.
-///
-/// A lock left by a client that stopped is released only once its three second
-/// lifetime runs out. The client library gives up after about 1.5 seconds, which
-/// fails work that would have gone through; this waits about 6.5 seconds.
-fn lock_wait_options() -> RetryOptions {
-	RetryOptions {
-		region_backoff: DEFAULT_REGION_BACKOFF,
-		lock_backoff: Backoff::no_jitter_backoff(2, 500, 20),
 	}
 }
 
@@ -2130,8 +2114,8 @@ mod tests {
 	use tonic::{Code, Status};
 
 	use super::{
-		TikvConfig, check_mutation_size, classify_batch, commit_error, kvs_error,
-		lock_wait_options, safepoint_from, validate_tls_paths,
+		TikvConfig, check_mutation_size, classify_batch, commit_error, kvs_error, safepoint_from,
+		validate_tls_paths,
 	};
 
 	#[test]
@@ -2234,14 +2218,6 @@ mod tests {
 			let classified = commit_error(err, false);
 			assert!(matches!(classified, Error::CommitOutcomeUnknown(_)), "got {classified:?}");
 		}
-	}
-
-	#[test]
-	fn the_lock_wait_outlasts_an_abandoned_lock() {
-		let mut backoff = lock_wait_options().lock_backoff;
-		let waited: Duration = std::iter::from_fn(|| backoff.next_delay_duration()).sum();
-		assert!(waited > Duration::from_secs(5), "waits {waited:?}");
-		assert!(waited < Duration::from_secs(8), "waits {waited:?}");
 	}
 
 	#[test]
