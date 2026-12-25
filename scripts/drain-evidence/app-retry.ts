@@ -30,7 +30,7 @@ for (const [i, [shape, { body, writers, begin, commit }]] of Object.entries(shap
   await db.query("UPSERT type::record('tally', $shape) SET n = 0;", { shape }).collect();
   const took: number[] = [], done: string[] = [], failed: Record<string, number> = {}, lost: string[] = [];
   for (let r = 0; r < rounds; r++) {
-    batch++;
+    batch++; if (r % 25 === 0) console.log(`进度 ${shape} ${r} ${Math.round(performance.now() / 1000)}s`);
     await Promise.all(Array.from({ length: writers }, async (_, who) => {
       const op = crypto.randomUUID(), params = { n: batch, who, op, shape, blob }, sql = `${begin} ${body} ${commit}`; const at = performance.now();
       try {
