@@ -1,0 +1,79 @@
+name: Temporary client check c
+on:
+  push:
+    branches: [test/client-c-20261225]
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: { persist-credentials: false }
+      - run: |
+          sudo rm -rf /usr/share/swift /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang llvm libclang-dev pkg-config perl make patch zlib1g-dev libssl-dev protobuf-compiler
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
+        with: { toolchain: "1.95.0", components: "clippy, rustfmt", targets: wasm32-unknown-unknown }
+      - run: |
+          cp -r vendor/surrealdb-tikv-client "$RUNNER_TEMP/client"
+          cd "$RUNNER_TEMP/client" && cargo +1.95.0 test --lib
+      - run: cargo test -p surrealdb-kvs-tikv --lib
+      - run: cargo clippy -p surrealdb-tikv-client -p surrealdb-kvs-tikv -p surrealdb-server --lib -- -D warnings
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/swift /usr/lib/jvm /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/powershell || true
+          docker build --target builder --file docker/Dockerfile --tag builder . >/tmp/image.log 2>&1 || { tail -40 /tmp/image.log; exit 1; }
+          docker run --rm -v "$PWD:/surrealdb" -e CARGO_INCREMENTAL=0 -e CARGO_NET_RETRY=10 -e RUST_MIN_STACK=8388608 \
+            -e SURREAL_BUILD_VERSION="$(jq -er .fork_release compatibility/native-quota-v1.json)" \
+            -e SURREAL_BUILD_METADATA="sha.${GITHUB_SHA:0:12}" -e SURREAL_BUILD_GIT_SHA="$GITHUB_SHA" builder \
+            --locked --profile release-thin --target x86_64-unknown-linux-gnu \
+            --no-default-features --features allocator,jwks,cjk,storage-rocksdb,storage-tikv >/tmp/build.log 2>&1 || { tail -80 /tmp/build.log; exit 1; }
+          sudo chown -R "$(id -u):$(id -g)" target/x86_64-unknown-linux-gnu/release-thin/surreal
+          cp target/x86_64-unknown-linux-gnu/release-thin/surreal . && ./surreal version
+          tar -czf client-check.linux-amd64.tgz surreal
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: client-check
+          path: client-check.linux-amd64.tgz
+          if-no-files-found: error
+  check:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{mode: slow, n: 200, rules: '0', k: 1}, {mode: slow, n: 200, rules: '1', k: 1}, {mode: slow, n: 200, rules: '0', k: 2}, {mode: run, n: 30, rules: '0', k: 1}, {mode: run, n: 30, rules: '1', k: 1}, {mode: time, n: 14, rules: '0', k: 1}, {mode: quiet, n: 1, rules: '0', k: 1}]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with: { name: client-check, path: "${{ runner.temp }}" }
+      - run: |
+          cd "$RUNNER_TEMP"; mkdir new; tar -xzf client-check.linux-amd64.tgz -C new; new/surreal version
+          mkdir old; curl -fsSL --proto '=https' -o old.tgz https://github.com/MainListActivity/surreal_ck/releases/download/native-quota-runtime-1449c04c16f7/surreal-native-quota.linux-amd64.tgz
+          echo "acd633c522640d4868e35e1aca82529b6fcd4100e19fe989dc109467fcf46fc4  old.tgz" | sha256sum -c -
+          tar -xzf old.tgz -C old
+      - run: |
+          sed -i 's/^\([[:space:]]*\)\[raftstore\]$/&\nraft-entry-max-size = "32MB"\nsplit-region-check-tick-interval = "1s"/' scripts/native-quota/disposable_tikv_ci.sh
+          sed -i 's/^\[storage\]$/[coprocessor]\nregion-max-size = "2MB"\nregion-split-size = "1MB"\nregion-max-keys = 4000\nregion-split-keys = 2000\n[storage]/' scripts/native-quota/disposable_tikv_ci.sh
+          bash scripts/native-quota/disposable_tikv_ci.sh start
+      - env:
+          SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216"
+          SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: "16777216"
+          SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216"
+          SURREAL_TIKV_ASYNC_COMMIT: "true"
+          RULES: ${{ matrix.rules }}
+          OLD: ${{ runner.temp }}/old/surreal
+        run: python3 -B scripts/drain-evidence/restart_check.py ${{ matrix.mode }} "$RUNNER_TEMP/new/surreal" new-true ${{ matrix.n }}
+      - if: always()
+        run: bash scripts/native-quota/disposable_tikv_ci.sh stop
