@@ -48,11 +48,11 @@ def lit(rid):
 
 
 def plain(col):
-    return all(part.replace("_", "a").isalnum() for part in col.split("."))
+    return all(part.replace("_", "a").isalnum() for part in col.replace("`", "").split("."))
 
 
 def path(col):
-    return ".".join(q(part) for part in col.split("."))
+    return ".".join(q(part) for part in col.replace("`", "").split("."))  # 关键字作字段名时，结构信息里自带反引号
 
 
 def recheck(run, table, index, cols, rid):
@@ -139,7 +139,7 @@ def sums(run, tables):
 
 
 def main():
-    started, count = time.time(), dict(databases=0, tables=0, indexes=0, rows=0, skipped=0, no_full=0, sums=0)
+    started, count = time.time(), dict(databases=0, empty=0, tables=0, indexes=0, rows=0, skipped=0, no_full=0, sums=0)
     wrong, failed, dangling, touched = 0, 0, {}, {}
     for ns in sql("INFO FOR ROOT STRUCTURE;")[0]["namespaces"]:
         for db in sql("INFO FOR NS STRUCTURE;", ns["name"])[0]["databases"]:
@@ -149,7 +149,16 @@ def main():
                 tables = [t["name"] for t in run("INFO FOR DB STRUCTURE;")[0]["tables"]]
             except Exception as e:
                 failed += 1; print(f"没能核对  {where}  {type(e).__name__} {str(e)[:140]}"); continue
-            for table in tables:
+            try:  # 空表不用查，生产上多数表是空的
+                filled = []
+                for at in range(0, len(tables), 40):
+                    part = tables[at:at + 40]
+                    got = run("".join(f"RETURN array::len((SELECT VALUE id FROM {q(t)} LIMIT 1));" for t in part))
+                    filled += [t for t, n in zip(part, got) if n]
+            except Exception as e:
+                failed += 1; print(f"没能核对  {where}  {type(e).__name__} {str(e)[:140]}"); continue
+            count["empty"] += len(tables) - len(filled)
+            for table in filled:
                 count["tables"] += 1
                 try:
                     info = run(f"INFO FOR TABLE {q(table)} STRUCTURE;")[0]
@@ -192,7 +201,7 @@ def main():
                 print(f"  {where}  {table}  {len(rows)} 行，缺关联 {len(lost)} 行")
                 for rid, times, gone in (lost + [r for r in rows if not r[2]])[:A.list]:
                     print(f"    {rid}  {' '.join(times)}{'  缺：' + ', '.join(map(str, gone)) if gone else ''}")
-    print(f"\n核对 {count['databases']} 个库、{count['tables']} 张表、{count['indexes']} 个索引、{count['rows']} 行次；额度明细 {count['sums']} 项；"
+    print(f"\n核对 {count['databases']} 个库、{count['tables']} 张有数据的表（另有 {count['empty']} 张空表没查）、{count['indexes']} 个索引、{count['rows']} 行次；额度明细 {count['sums']} 项；"
           f"字段是列表而跳过 {count['skipped']} 行次；没能查「索引多出来的行」的索引 {count['no_full']} 个；用时 {round(time.time() - started)} 秒")
     print(f"结论：对不上 {wrong} 项，没能核对 {failed} 处")
     return 2 if failed else 1 if wrong else 0
