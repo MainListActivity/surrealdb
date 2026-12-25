@@ -86,6 +86,8 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     options: TransactionOptions,
     keyspace: Keyspace,
     is_heartbeat_started: bool,
+    /// Whether a commit was attempted, so that the primary key may already be committed.
+    commit_attempted: bool,
     start_instant: Instant,
 }
 
@@ -109,6 +111,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             options,
             keyspace,
             is_heartbeat_started: false,
+            commit_attempted: false,
             start_instant: std::time::Instant::now(),
         }
     }
@@ -663,6 +666,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
 
         self.start_auto_heartbeat().await;
+        self.commit_attempted = true;
 
         let res = Committer::new(
             primary_key,
@@ -727,7 +731,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.buffer.get_write_size() as u64,
             self.start_instant,
         )
-        .rollback()
+        .rollback(self.commit_attempted)
         .await;
 
         if res.is_ok() {
@@ -1470,30 +1474,54 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(())
     }
 
-    async fn rollback(self) -> Result<()> {
+    /// Rolls the transaction back.
+    ///
+    /// After a commit attempt the primary key may be committed although the answer was lost. The
+    /// primary decides for the whole transaction, so it is rolled back alone first and the other
+    /// keys follow only once the store confirms it. Rolling all of them back at once would discard
+    /// the keys of the other regions while the primary refuses, and keep half a transaction. Locks
+    /// left behind are resolved from the state of the primary.
+    async fn rollback(self, commit_attempted: bool) -> Result<()> {
         debug!("rolling back");
         if self.options.kind == TransactionKind::Optimistic && self.mutations.is_empty() {
             return Ok(());
         }
-        let keys = self
+        let mut keys: Vec<Key> = self
             .mutations
-            .into_iter()
-            .map(|mutation| mutation.key.into());
+            .iter()
+            .map(|m| m.key.clone().into())
+            .collect();
+        if commit_attempted && keys.len() > 1 {
+            if let Some(primary) = self.primary_key.clone() {
+                keys.retain(|key| key != &primary);
+                self.rollback_keys(vec![primary]).await?;
+            }
+        }
+        self.rollback_keys(keys).await
+    }
+
+    async fn rollback_keys(&self, keys: Vec<Key>) -> Result<()> {
+        let lock_backoff = self.options.retry_options.lock_backoff.clone();
+        let region_backoff = self.options.retry_options.region_backoff.clone();
         match self.options.kind {
             TransactionKind::Optimistic => {
-                let req = new_batch_rollback_request(keys, self.start_version);
-                let plan = PlanBuilder::new(self.rpc, self.keyspace, req)
-                    .resolve_lock(self.options.retry_options.lock_backoff, self.keyspace)
-                    .retry_multi_region(self.options.retry_options.region_backoff)
+                let req = new_batch_rollback_request(keys.into_iter(), self.start_version);
+                let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, req)
+                    .resolve_lock(lock_backoff, self.keyspace)
+                    .retry_multi_region(region_backoff)
                     .extract_error()
                     .plan();
                 plan.execute().await?;
             }
             TransactionKind::Pessimistic(for_update_ts) => {
-                let req = new_pessimistic_rollback_request(keys, self.start_version, for_update_ts);
-                let plan = PlanBuilder::new(self.rpc, self.keyspace, req)
-                    .resolve_lock(self.options.retry_options.lock_backoff, self.keyspace)
-                    .retry_multi_region(self.options.retry_options.region_backoff)
+                let req = new_pessimistic_rollback_request(
+                    keys.into_iter(),
+                    self.start_version,
+                    for_update_ts,
+                );
+                let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, req)
+                    .resolve_lock(lock_backoff, self.keyspace)
+                    .retry_multi_region(region_backoff)
                     .extract_error()
                     .plan();
                 plan.execute().await?;
@@ -1561,3 +1589,72 @@ fn heartbeat_is_txn_not_found(err: &Error) -> bool {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::mock::{MockKvClient, MockPdClient};
+    use crate::proto::kvrpcpb;
+
+    /// Commits a transaction over three regions whose primary commit is applied but never
+    /// answered, rolls it back, and returns the keys whose rollback was requested, in order.
+    async fn rolled_back_after_a_lost_commit(primary_committed: bool) -> (bool, Vec<Vec<Vec<u8>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let client = MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            if req.is::<kvrpcpb::PrewriteRequest>() {
+                return Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::CommitRequest>() {
+                return Err(Error::GrpcAPI(tonic::Status::unavailable("answer lost")));
+            }
+            let req = req
+                .downcast_ref::<kvrpcpb::BatchRollbackRequest>()
+                .expect("a rollback");
+            log.lock().unwrap().push(req.keys.clone());
+            let refused = primary_committed && req.keys.contains(&vec![1]);
+            Ok(Box::new(kvrpcpb::BatchRollbackResponse {
+                error: refused.then(|| kvrpcpb::KeyError {
+                    abort: "Txn(Mvcc(Committed))".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }) as Box<dyn Any>)
+        }));
+        let options = TransactionOptions::new_optimistic()
+            .heartbeat_option(HeartbeatOption::NoHeartbeat)
+            .drop_check(CheckLevel::None)
+            .retry_options(RetryOptions::none());
+        let mut txn = Transaction::new(
+            Timestamp::from_version(1),
+            Arc::new(client),
+            options,
+            Keyspace::Disable,
+        );
+        for key in [vec![1u8], vec![20], vec![251]] {
+            txn.put(key, vec![1]).await.unwrap();
+        }
+        assert!(txn.commit().await.is_err());
+        let done = txn.rollback().await.is_ok();
+        let asked = asked.lock().unwrap().clone();
+        (done, asked)
+    }
+
+    #[tokio::test]
+    async fn a_committed_primary_stops_the_rollback_of_the_other_keys() {
+        let (done, asked) = rolled_back_after_a_lost_commit(true).await;
+        assert!(!done);
+        assert_eq!(asked, vec![vec![vec![1u8]]]);
+    }
+
+    #[tokio::test]
+    async fn the_other_keys_follow_a_rolled_back_primary() {
+        let (done, mut asked) = rolled_back_after_a_lost_commit(false).await;
+        assert!(done);
+        assert_eq!(asked.remove(0), vec![vec![1u8]]);
+        asked.sort();
+        assert_eq!(asked, vec![vec![vec![20u8]], vec![vec![251]]]);
+    }
+}
