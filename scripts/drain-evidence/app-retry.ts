@@ -1,5 +1,7 @@
 // bun app-retry.ts <label> <rounds> : run inside the application checkout; two backends / two browsers write the same records through the real application code
 import { Surreal, RecordId } from "surrealdb";
+import { appendFileSync } from "node:fs";
+const note = (...a: unknown[]) => appendFileSync("/tmp/ledger.txt", a.join("|") + "\n");
 import { createServerSurreal } from "./server/src/db/surreal-close";
 import { retryAtomicConflict } from "./server/src/db/atomic-conflict-retry";
 import { writeVotingTransaction } from "./server/src/meeting/roster-votes";
@@ -32,14 +34,14 @@ for (const [i, [shape, { body, writers, begin, commit }]] of Object.entries(shap
   for (let r = 0; r < rounds; r++) {
     batch++;
     await Promise.all(Array.from({ length: writers }, async (_, who) => {
-      const op = crypto.randomUUID(), params = { n: batch, who, op, shape, blob }, sql = `${begin} ${body} ${commit}`; const at = performance.now();
+      const op = crypto.randomUUID(), params = { n: batch, who, op, shape, blob }, sql = `${begin} ${body} ${commit}`; const at = performance.now(); note("start", i, r, who, op);
       try {
         if (shape.includes("投票")) await writeVotingTransaction({ query: (q: string, p: Record<string, unknown>) => servers[who % 2]!.query(q, p).collect() } as never, sql, params);
         else if (shape.startsWith("后端")) await retryAtomicConflict(() => servers[who]!.query(sql, params).collect());
         else await browsers[who]!.query(sql, params);
-        done.push(op);
-      } catch (e) { const m = String((e as Error).message).replace(/[^\x20-\x7e\u4e00-\u9fff]/g, ".").replace(/conflict: .*? This/, "conflict: … This").slice(0, 170); failed[m] = (failed[m] ?? 0) + 1; lost.push(op); }
-      took.push(performance.now() - at);
+        done.push(op); note("ok", i, r, who, op, done.length);
+      } catch (e) { const m = String((e as Error).message).replace(/[^\x20-\x7e\u4e00-\u9fff]/g, ".").replace(/conflict: .*? This/, "conflict: … This").slice(0, 170); failed[m] = (failed[m] ?? 0) + 1; lost.push(op); note("fail", i, r, who, op); }
+      took.push(performance.now() - at); if (r > rounds - 3 || r % 50 === 0) note("took", i, r, who, op, took.length);
     }));
   }
   const [n, ops] = await db.query<[number, string[]]>("SELECT VALUE n FROM ONLY type::record('tally', $shape); SELECT VALUE op FROM receipt WHERE shape = $shape;", { shape }).collect(); const set = new Set(ops); took.sort((a, b) => a - b);
