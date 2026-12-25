@@ -27,9 +27,12 @@ use surrealdb_kvs::{
 	DestroyRange, DestroyRangeHandle, Key, KeyRange, Maintenance, MaintenanceHandle, Metrics,
 	TransactionBuilder, TransactionType, Val,
 };
+use tikv::backoff::DEFAULT_REGION_BACKOFF;
 pub use tikv::transaction::ScanPath;
 use tikv::transaction::{HeartbeatOption, ResolveLocksOptions};
-use tikv::{CheckLevel, Config, TimestampExt, TransactionClient, TransactionOptions};
+use tikv::{
+	Backoff, CheckLevel, Config, RetryOptions, TimestampExt, TransactionClient, TransactionOptions,
+};
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, instrument, trace, warn};
 
@@ -94,7 +97,15 @@ fn check_mutation_size(config: &TikvConfig, key_len: usize, val_len: usize) -> R
 	Ok(())
 }
 
-fn commit_error(e: tikv::Error) -> Error {
+///
+/// `rolled_back` says the rollback that follows a failed commit succeeded. The
+/// client resends a prewrite whose reply was lost, so giving up on a lock does
+/// not by itself prove that an earlier attempt applied nothing; a rollback the
+/// cluster accepted does. Without that proof the outcome is unknown.
+fn commit_error(e: tikv::Error, rolled_back: bool) -> Error {
+	if !rolled_back && reports_lock(&e) {
+		return Error::CommitOutcomeUnknown(e.to_string());
+	}
 	// `UndeterminedError` is the client's own verdict, but it only sets it for
 	// `Grpc`, so the transport variants are listed rather than relied upon.
 	// `GrpcAPI` is what every unary RPC produces, `Grpc` the channel-level one.
@@ -112,6 +123,14 @@ fn commit_error(e: tikv::Error) -> Error {
 	} else {
 		classified
 	}
+}
+
+/// Whether a failure is, or contains, a lock that could not be resolved.
+fn reports_lock(e: &tikv::Error) -> bool {
+	if let tikv::Error::MultipleKeyErrors(errs) | tikv::Error::ExtractedErrors(errs) = e {
+		return errs.iter().any(reports_lock);
+	}
+	matches!(e, tikv::Error::ResolveLockError(_))
 }
 
 /// Classify a batch of per-key errors, each already converted by `kvs_error`.
@@ -245,8 +264,11 @@ fn kvs_error(e: tikv::Error) -> Error {
 				Error::Transaction(e.to_string())
 			}
 		}
+		// Another transaction still held a lock when the wait ran out. This one
+		// applied nothing, so running it again is safe, and by then the holder
+		// has finished or its lock has expired.
+		tikv::Error::ResolveLockError(_) => Error::TransactionConflict(e.to_string()),
 		tikv::Error::Unimplemented
-		| tikv::Error::ResolveLockError(_)
 		| tikv::Error::InvalidTransactionType
 		| tikv::Error::OperationAfterCommitError
 		| tikv::Error::OnePcFailure
@@ -657,7 +679,8 @@ impl Datastore {
 		let cfg = &self.handle.config;
 		// All transactions are optimistic
 		let mut opt = TransactionOptions::new_optimistic()
-			.heartbeat_option(HeartbeatOption::FixedTime(COMMIT_HEARTBEAT_INTERVAL));
+			.heartbeat_option(HeartbeatOption::FixedTime(COMMIT_HEARTBEAT_INTERVAL))
+			.retry_options(lock_wait_options());
 		// Use async commit to determine transaction state earlier
 		if cfg.async_commit {
 			opt = opt.use_async_commit();
@@ -698,6 +721,18 @@ impl Datastore {
 			}
 			Err(e) => Err(kvs_error(e)),
 		}
+	}
+}
+
+/// How long an operation waits for another transaction's lock.
+///
+/// A lock left by a client that stopped is released only once its three second
+/// lifetime runs out. The client library gives up after about 1.5 seconds, which
+/// fails work that would have gone through; this waits about 6.5 seconds.
+fn lock_wait_options() -> RetryOptions {
+	RetryOptions {
+		region_backoff: DEFAULT_REGION_BACKOFF,
+		lock_backoff: Backoff::no_jitter_backoff(2, 500, 20),
 	}
 }
 
@@ -1023,7 +1058,9 @@ impl Transactable for Transaction {
 			let mut inner = self.inner.write().await;
 			// Commit this transaction
 			if let Err(err) = inner.tx.commit().await {
-				if let Err(inner_err) = inner.tx.rollback().await {
+				let rollback = inner.tx.rollback().await;
+				let rolled_back = rollback.is_ok();
+				if let Err(inner_err) = rollback {
 					error!(
 						target: TARGET,
 						commit_error = %err,
@@ -1039,7 +1076,7 @@ impl Transactable for Transaction {
 						"TiKV transaction commit failed; rollback succeeded",
 					);
 				}
-				return Err(commit_error(err));
+				return Err(commit_error(err, rolled_back));
 			}
 			trace!(
 				target: TARGET,
@@ -2093,8 +2130,8 @@ mod tests {
 	use tonic::{Code, Status};
 
 	use super::{
-		TikvConfig, check_mutation_size, classify_batch, commit_error, kvs_error, safepoint_from,
-		validate_tls_paths,
+		TikvConfig, check_mutation_size, classify_batch, commit_error, kvs_error,
+		lock_wait_options, safepoint_from, validate_tls_paths,
 	};
 
 	#[test]
@@ -2175,7 +2212,7 @@ mod tests {
 		];
 		for err in transport {
 			let rendered = err.to_string();
-			let classified = commit_error(err);
+			let classified = commit_error(err, true);
 			let Error::CommitOutcomeUnknown(message) = classified else {
 				panic!("expected CommitOutcomeUnknown for {rendered}, got {classified:?}");
 			};
@@ -2184,10 +2221,34 @@ mod tests {
 	}
 
 	#[test]
+	fn an_unresolved_lock_can_be_retried_only_when_nothing_was_applied() {
+		let lock = || tikv::Error::ResolveLockError(vec![]);
+		let batch = || tikv::Error::ExtractedErrors(vec![lock()]);
+		for err in [lock(), batch()] {
+			assert!(kvs_error(err).is_retryable());
+		}
+		for err in [lock(), batch()] {
+			assert!(commit_error(err, true).is_retryable());
+		}
+		for err in [lock(), batch()] {
+			let classified = commit_error(err, false);
+			assert!(matches!(classified, Error::CommitOutcomeUnknown(_)), "got {classified:?}");
+		}
+	}
+
+	#[test]
+	fn the_lock_wait_outlasts_an_abandoned_lock() {
+		let mut backoff = lock_wait_options().lock_backoff;
+		let waited: Duration = std::iter::from_fn(|| backoff.next_delay_duration()).sum();
+		assert!(waited > Duration::from_secs(5), "waits {waited:?}");
+		assert!(waited < Duration::from_secs(8), "waits {waited:?}");
+	}
+
+	#[test]
 	fn cluster_rejections_during_commit_stay_definite() {
 		// A decision the cluster reached and reported is unambiguous, so it must
 		// not be blurred into an unknown outcome.
-		let classified = commit_error(tikv::Error::DuplicateKeyInsertion);
+		let classified = commit_error(tikv::Error::DuplicateKeyInsertion, true);
 		assert!(matches!(classified, Error::TransactionKeyAlreadyExists), "got {classified:?}");
 	}
 
