@@ -37,7 +37,8 @@ Items 1 to 3 are in `src/transaction/transaction.rs` and
    copy's protocol has neither. An encountered lock is settled by
    `CheckTxnStatus` on the primary, and an expired async-commit primary
    by all of its secondaries. `resolve_locks` takes no caller timestamp
-   here and passes zero. Unit tests are in `src/transaction/lock.rs`.
+   here and passes zero, and a lock whose primary is not written yet is
+   reported as live rather than waited for inside the resolver. Unit tests are in `src/transaction/lock.rs`.
 
 ### Verifying tests
 

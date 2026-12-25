@@ -352,7 +352,6 @@ impl LockResolver {
     ) -> Result<LockAction> {
         let status = match self
             .get_txn_status_from_lock(
-                OPTIMISTIC_BACKOFF,
                 lock,
                 caller_start_ts,
                 current_ts,
@@ -414,7 +413,6 @@ impl LockResolver {
             // this time letting TiKV roll back the expired primary.
             let status = self
                 .get_txn_status_from_lock(
-                    OPTIMISTIC_BACKOFF,
                     lock,
                     caller_start_ts,
                     current_ts,
@@ -675,7 +673,6 @@ impl LockResolver {
     #[allow(clippy::too_many_arguments)]
     async fn get_txn_status_from_lock(
         &mut self,
-        mut backoff: Backoff,
         lock: &kvrpcpb::LockInfo,
         caller_start_ts: u64,
         current_ts: u64,
@@ -719,22 +716,15 @@ impl LockResolver {
                         );
                         rollback_if_not_exist = true;
                         continue;
-                    } else if lock.lock_type == kvrpcpb::Op::PessimisticLock as i32 {
-                        let status = TransactionStatus {
-                            kind: TransactionStatusKind::Locked(lock.lock_ttl, lock.clone()),
-                            action: kvrpcpb::Action::NoAction,
-                            is_expired: false,
-                        };
-                        return Ok(Arc::new(status));
                     }
-
-                    if let Some(duration) = backoff.next_delay_duration() {
-                        sleep(duration).await;
-                        continue;
-                    }
-                    // Upstream returns `TxnNotFound`. The primary is still being prewritten, so to
-                    // the caller this is a lock it gave up waiting for, as with any live lock.
-                    return Err(Error::ResolveLockError(vec![lock.clone()]));
+                    // The primary has not been written yet. Upstream waits here for it; this copy
+                    // reports the lock as live instead, so that the caller reads the key again
+                    // after each wait and notices when the lock itself is gone.
+                    return Ok(Arc::new(TransactionStatus {
+                        kind: TransactionStatusKind::Locked(lock.lock_ttl, lock.clone()),
+                        action: kvrpcpb::Action::NoAction,
+                        is_expired: false,
+                    }));
                 }
                 Err(err) => return Err(err),
             }
@@ -793,6 +783,7 @@ mod tests {
         /// `Ok(min_commit_ts)` for a key still locked, `Err(commit_ts)` for one that is not.
         secondaries: [std::result::Result<u64, u64>; 2],
         secondary_is_async: bool,
+        primary_missing: bool,
         resolved: Mutex<Vec<u64>>,
         forced: Mutex<bool>,
     }
@@ -803,6 +794,7 @@ mod tests {
                 primary_ttl,
                 secondaries,
                 secondary_is_async: true,
+                primary_missing: false,
                 resolved: Mutex::default(),
                 forced: Mutex::default(),
             }
@@ -810,6 +802,17 @@ mod tests {
 
         fn answer(&self, req: &dyn Any) -> Result<Box<dyn Any>> {
             if let Some(req) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                if self.primary_missing {
+                    let error = (!req.rollback_if_not_exist).then(|| kvrpcpb::KeyError {
+                        txn_not_found: Some(kvrpcpb::TxnNotFound::default()),
+                        ..Default::default()
+                    });
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        action: kvrpcpb::Action::LockNotExistRollback as i32,
+                        error,
+                        ..Default::default()
+                    }));
+                }
                 if req.force_sync_commit {
                     *self.forced.lock().unwrap() = true;
                     return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
@@ -894,5 +897,18 @@ mod tests {
         let (_, resolved, forced) = meet(store, 0).await;
         assert!(forced);
         assert_eq!(resolved, vec![0]);
+    }
+
+    #[tokio::test]
+    async fn an_unwritten_primary_is_live_until_the_lock_expires() {
+        let missing = || Store {
+            primary_missing: true,
+            ..Store::new(0, [Ok(70), Ok(90)])
+        };
+        let (live, resolved, _) = meet(missing(), 20_000).await;
+        assert_eq!(live, 1);
+        assert!(resolved.is_empty());
+        let (live, resolved, _) = meet(missing(), 0).await;
+        assert_eq!((live, resolved), (0, vec![0]));
     }
 }
