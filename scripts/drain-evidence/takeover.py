@@ -96,14 +96,15 @@ fails = 0; held_total = 0
 for n in range(ROUNDS):
     cold = n % 2 == 0  # 偶数轮：先者死后才启动后者；奇数轮：两者同时在线（蓝绿切换的样子）
     if n: start(FIRST)
-    if not cold and (SECOND not in live or live[SECOND].p.poll() is not None): start(SECOND)
-    elif SECOND in live and live[SECOND].p.poll() is None: live[SECOND].stop()
+    alive = SECOND in live and live[SECOND].p.poll() is None
+    if cold and alive: live[SECOND].stop()
+    if not cold and not alive: start(SECOND)
     halt, why = threading.Event(), collections.Counter(); th = load(FIRST, halt, why); time.sleep(random.uniform(4, 8))
     live[FIRST].kill(); halt.set(); at = time.time(); held = LOCKS(); [x.join(70) for x in th]
     if cold: start(SECOND)
     halt2, why2 = threading.Event(), collections.Counter(); th2 = load(SECOND, halt2, why2); time.sleep(8); halt2.set(); [x.join(70) for x in th2]
     got = check(SECOND); time.sleep(2); left = LOCKS()
-    held_total += held.get("locks", 0); ok = not (got["丢失"] or got["半截"] or got["索引不符"] or any(got["计数差"])); fails += not ok
+    held_total += held.get("锁", 0); ok = not (got["丢失"] or got["半截"] or got["索引不符"] or any(got["计数差"])); fails += not ok
     out("轮", n=n, 方式="后者停机状态启动" if cold else "两者同时在线", 强杀时留下的锁=held, 核对=got, 接手后的写入={k: v for k, v in why2.items()}, 接手并核对后剩余的锁=left, 通过=ok)
 time.sleep(70); out("总计", 先写=sys.argv[1][-12:], 接手=sys.argv[2][-12:], 轮数=ROUNDS, 不通过=fails, 累计留下的锁=held_total, 清理一轮后剩余=LOCKS(), 最终核对=check(SECOND))
 
