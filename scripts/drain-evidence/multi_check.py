@@ -160,6 +160,23 @@ def mute():
     n = random.randrange(3); proxy.muted[n] = time.time() + random.uniform(1.5, 5); time.sleep(5)
 
 
+def planned():
+    """stop every database cleanly, restart every store, start the databases again"""
+    with gate:
+        codes = [x.stop() for x in servers]
+        subprocess.run(["docker", "restart", "-t", "30", *b.STORES], check=True, stdout=subprocess.DEVNULL)
+        end = time.time() + 120
+        while time.time() < end and [x[1] for x in stores()] != ["Up"] * 3: time.sleep(1)
+        time.sleep(3)
+        for i in range(3):
+            for again in range(6):
+                try:
+                    servers[i] = b.Server(f"{LABEL}-{i}"); break
+                except (AssertionError, OSError) as e:
+                    b.out("restart-failed", again=again, error=str(e)[:300]); time.sleep(3)
+        b.out("planned", exit_codes=codes)
+
+
 def kill_store():
     store = random.choice(b.STORES)
     subprocess.run(["docker", "kill", "-s", "KILL", store], check=True, stdout=subprocess.DEVNULL)
@@ -174,7 +191,7 @@ with lock:
     b.out("before-faults", ok={s: sum(x == [s, "ok"] for x in state.values()) for s in ("three", "big", "count")}, kinds=dict(why), **machine())
 for lap in range(ROUNDS):
     time.sleep(random.uniform(3, 6))
-    jobs = [threading.Thread(target=f) for f in {"server": [kill_server], "store": [kill_store], "both": [kill_store, kill_server], "mute": [mute, mute], "mute-kill": [mute, kill_server], "none": []}[FAULT]]
+    jobs = [threading.Thread(target=f) for f in {"server": [kill_server], "store": [kill_store], "both": [kill_store, kill_server], "mute": [mute, mute], "planned": [planned], "mute-kill": [mute, kill_server], "none": []}[FAULT]]
     [j.start() for j in jobs]; [j.join() for j in jobs]
     time.sleep(6)
     if lap % 5 == 4:
