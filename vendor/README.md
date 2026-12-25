@@ -39,6 +39,12 @@ Items 1 to 3 are in `src/transaction/transaction.rs` and
    by all of its secondaries. `resolve_locks` takes no caller timestamp
    here and passes zero, and a lock whose primary is not written yet is
    reported as live rather than waited for inside the resolver. Unit tests are in `src/transaction/lock.rs`.
+5. **A lock scan keeps the end of its shard** (`src/transaction/requests.rs`).
+   Upstream, `ScanLockRequest` takes only the start of the shard it is
+   given, so a shard that is retried is split over every region up to the
+   end of the whole range, and each of those does the same on its own
+   retry. While a store restarts, one cleanup pass grew into millions of
+   requests.
 
 ### Verifying tests
 

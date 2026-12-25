@@ -565,7 +565,11 @@ impl Shardable for kvrpcpb::ScanLockRequest {
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
+        // Both bounds: a shard that is retried is split again from this request,
+        // and one left open at the end would be split over every later region,
+        // each of which does the same on its own next retry.
         self.start_key = shard.0;
+        self.end_key = shard.1;
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
@@ -1021,6 +1025,16 @@ impl Merge<kvrpcpb::UnsafeDestroyRangeResponse> for Collect {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::new_scan_lock_request;
+    use crate::backoff::Backoff;
+    use crate::mock::{MockKvClient, MockPdClient};
+    use crate::proto::errorpb;
+    use crate::request::{Collect, Keyspace, Plan, PlanBuilder};
+    use crate::transaction::{ResolveLocksContext, ResolveLocksOptions};
     use crate::common::Error::PessimisticLockError;
     use crate::common::Error::ResolveLockError;
     use crate::proto::kvrpcpb;
@@ -1028,6 +1042,48 @@ mod tests {
     use crate::request::CollectWithShard;
     use crate::request::ResponseWithShard;
     use crate::KvPair;
+
+    #[tokio::test]
+    async fn a_retried_lock_scan_stays_in_its_region() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = sent.clone();
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let req = req.downcast_ref::<kvrpcpb::ScanLockRequest>().unwrap();
+                assert!(
+                    req.start_key.is_empty() || req.start_key[0] >= 250 || !req.end_key.is_empty(),
+                    "the scan runs past its region: {req:?}"
+                );
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(kvrpcpb::ScanLockResponse {
+                    region_error: Some(errorpb::Error {
+                        stale_command: Some(errorpb::StaleCommand {}),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let plan = PlanBuilder::new(
+            pd_client,
+            Keyspace::Disable,
+            new_scan_lock_request(vec![], vec![], 1, 10),
+        )
+        .cleanup_locks(
+            ResolveLocksContext::default(),
+            ResolveLocksOptions::default(),
+            Backoff::no_backoff(),
+            Keyspace::Disable,
+        )
+        .retry_multi_region(Backoff::no_jitter_backoff(1, 1, 4))
+        .extract_error()
+        .merge(Collect)
+        .plan();
+        assert!(plan.execute().await.is_err());
+        // Three regions, each asked once and then retried at most four times.
+        let sent = sent.load(Ordering::SeqCst);
+        assert!((3..=15).contains(&sent), "sent {sent} requests");
+    }
 
     #[tokio::test]
     async fn test_merge_pessimistic_lock_response() {
