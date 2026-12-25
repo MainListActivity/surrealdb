@@ -15,7 +15,7 @@ jobs:
         bin: [v7]
         ac: ['false']
         tiny: ['yes']
-        what: ['takeover.py v7 v6 20', 'takeover.py v6 v7 10']
+        what: ['clean.py v7 20 v6', 'takeover.py v7 v6 20', 'takeover.py v6 v7 10']
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }

@@ -34,8 +34,11 @@ def unescape(s):
         else: b += s[i].encode(); i += 1
     return bytes(b)
 def locks():
-    t = sh(f"docker exec {STORES[0]} /tikv-ctl --host 127.0.0.1:20160 scan --from z --to zz --limit 400000 --show-cf lock 2>/tmp/ctl.err")
-    keys = [unescape(l[5:].strip()) for l in t.splitlines() if l.startswith("key: ")]
+    t = sh(f"docker exec {STORES[0]} /tikv-ctl --host 127.0.0.1:20160 scan --from z --to zz --limit 20000000 --show-cf lock 2>/tmp/ctl.err")
+    keys, key = [], None  # 每个键都会列出，只有带 lock cf value 的才真有锁
+    for l in t.splitlines():
+        if l.startswith("key: "): key = l[5:].strip()
+        elif "lock cf value" in l: keys.append(unescape(key))
     starts = sorted(bytes.fromhex(r.get("start_key") or "") for r in json.loads(urllib.request.urlopen("http://127.0.0.1:2379/pd/api/v1/regions", timeout=20).read())["regions"])
     if not keys and "ilure" in open("/tmp/ctl.err").read(): return {"锁": -1, "错误": open("/tmp/ctl.err").read()[-200:]}
     return {"锁": len(keys), "涉及分区": len({bisect.bisect_right(starts, k[1:]) for k in keys}), "总分区": len(starts)}
