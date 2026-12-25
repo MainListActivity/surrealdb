@@ -1,7 +1,7 @@
 name: Temporary lock wait check
 on:
   push:
-    branches: [test/ledger-20261225]
+    branches: [test/runtime2-20261225]
 permissions:
   contents: read
   actions: read
@@ -11,14 +11,25 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 8
       matrix:
         include:
-          - {bin: 'v6', tiny: 'no', bun: '1.3.11', rep: '1'}
-          - {bin: 'v6', tiny: 'no', bun: '1.3.11', rep: '2'}
-          - {bin: 'v6', tiny: 'no', bun: '1.3.11', rep: '3'}
-          - {bin: 'v7', tiny: 'no', bun: '1.3.11', rep: '1'}
-          - {bin: 'v7', tiny: 'no', bun: '1.3.11', rep: '2'}
+          - {bin: 'v7', tiny: 'no', mode: 'default', bun: '1.3.11', env: 'A=1', form: 'src', rep: '1'}
+          - {bin: 'v7', tiny: 'no', mode: 'default', bun: '1.3.11', env: 'A=1', form: 'bundle', rep: '1'}
+          - {bin: 'v7', tiny: 'no', mode: 'no-jit', bun: '1.3.11', env: 'BUN_JSC_useJIT=0', form: 'src', rep: '1'}
+          - {bin: 'v7', tiny: 'no', mode: 'no-dfg', bun: '1.3.11', env: 'BUN_JSC_useDFGJIT=0', form: 'src', rep: '1'}
+          - {bin: 'v7', tiny: 'no', mode: 'no-ftl', bun: '1.3.11', env: 'BUN_JSC_useFTLJIT=0', form: 'src', rep: '1'}
+          - {bin: 'v7', tiny: 'no', mode: 'no-concurrent', bun: '1.3.11', env: 'BUN_JSC_useConcurrentJIT=0', form: 'src', rep: '1'}
+          - {bin: 'v7', tiny: 'no', mode: 'latest', bun: '1.5.0', env: 'A=1', form: 'src', rep: '1'}
+          - {bin: 'v7', tiny: 'no', mode: 'node', bun: '1.3.11', env: 'A=1', form: 'bundle', rep: '1'}
+          - {bin: 'v7', tiny: 'no', mode: 'default', bun: '1.3.11', env: 'A=1', form: 'src', rep: '2'}
+          - {bin: 'v7', tiny: 'no', mode: 'default', bun: '1.3.11', env: 'A=1', form: 'bundle', rep: '2'}
+          - {bin: 'v7', tiny: 'no', mode: 'no-jit', bun: '1.3.11', env: 'BUN_JSC_useJIT=0', form: 'src', rep: '2'}
+          - {bin: 'v7', tiny: 'no', mode: 'no-dfg', bun: '1.3.11', env: 'BUN_JSC_useDFGJIT=0', form: 'src', rep: '2'}
+          - {bin: 'v7', tiny: 'no', mode: 'no-ftl', bun: '1.3.11', env: 'BUN_JSC_useFTLJIT=0', form: 'src', rep: '2'}
+          - {bin: 'v7', tiny: 'no', mode: 'no-concurrent', bun: '1.3.11', env: 'BUN_JSC_useConcurrentJIT=0', form: 'src', rep: '2'}
+          - {bin: 'v7', tiny: 'no', mode: 'latest', bun: '1.5.0', env: 'A=1', form: 'src', rep: '2'}
+          - {bin: 'v7', tiny: 'no', mode: 'node', bun: '1.3.11', env: 'A=1', form: 'bundle', rep: '2'}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
@@ -49,7 +60,10 @@ jobs:
           "$RUNNER_TEMP/${{ matrix.bin }}/surreal" start --no-banner --log warn --user root --pass root --bind 127.0.0.1:8000 --allow-all tikv://127.0.0.1:2379 >/tmp/db.log 2>&1 &
           timeout 90 bash -c 'until curl -fs http://127.0.0.1:8000/health; do sleep 1; done'
           cp ../scripts/drain-evidence/app-retry.ts .
-          timeout 4200 bun --preload ./server/test/setup-env.ts app-retry.ts "${{ matrix.bin }}-${{ matrix.tiny }}" 400 0,1,2 || { tail -20 /tmp/db.log; exit 1; }
+          cp ../scripts/drain-evidence/bundle.mjs .; export ${{ matrix.env }}; bun --version; node --version
+          case '${{ matrix.mode }}-${{ matrix.form }}' in node-*) set -- node bundle.mjs;; *-bundle) set -- bun bundle.mjs;; *) set -- bun --preload ./server/test/setup-env.ts app-retry.ts;; esac
+          timeout 4200 "$@" "${{ matrix.mode }}-${{ matrix.form }}" 400 0,1,2 || { tail -20 /tmp/db.log; exit 1; }
+          python3 -I ../scripts/drain-evidence/order.py
           python3 -I ../scripts/drain-evidence/ledger.py
       - if: always()
         run: bash scripts/native-quota/disposable_tikv_ci.sh stop
