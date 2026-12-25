@@ -201,3 +201,32 @@ jobs:
           sudo bash "$D/one/up.sh" "$D" "$6" "$2" "$RUNNER_TEMP/${{ matrix.bin }}/surreal" | tail -1
           echo "bin=${{ matrix.bin }} set=${{ matrix.set }}"
           LIGHT=.1 DOWN=1,4,10 python3 -B "$D/one/one.py" "$3" "$4" "$5"
+  bigval:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env: { PD_BINARY: /tmp/pd-server, TIKV_BINARY: /tmp/tikv-server, FORK_BINARY: /tmp/fork/surreal, SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: "167772160", SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216", SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216", SURREAL_EXPORT_BATCH_SIZE: "8", SURREAL_VM_QUANTUM: "16" }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: { persist-credentials: false, repository: MainListActivity/surreal_ck, ref: bceba87e74ea3eebe69d93925846ceb4e14ca4d4 }
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with: { name: cli-amd64, path: "${{ runner.temp }}/v7art", run-id: 51823486834, github-token: "${{ github.token }}" }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with: { bun-version: 1.3.11 }
+      - run: corepack enable && corepack prepare pnpm@10.32.1 --activate && pnpm install --frozen-lockfile
+      - run: |
+          set -euo pipefail
+          curl -sfL -o /tmp/pd.tgz https://tiup-mirrors.pingcap.com/pd-v8.5.0-linux-amd64.tar.gz
+          echo "40069970172f0aa14e655a2d5af09aae79c0688fedc47abdae84d7fd9ec34903  /tmp/pd.tgz" | sha256sum -c -
+          curl -sfL -o /tmp/tikv.tgz https://tiup-mirrors.pingcap.com/tikv-v8.5.0-linux-amd64.tar.gz
+          echo "bc1266b5a5a82dea39c75f93f84b2d5118b73ad5a82a3f43a370e9f4264257eb  /tmp/tikv.tgz" | sha256sum -c -
+          tar -xzf /tmp/pd.tgz -C /tmp pd-server; tar -xzf /tmp/tikv.tgz -C /tmp tikv-server
+          mkdir /tmp/fork; tar -xzf "$RUNNER_TEMP/v7art/surreal-native-quota.linux-amd64.tgz" -C /tmp/fork; /tmp/fork/surreal version | grep -F ee9135483a54
+          printf 'FROM docker.io/library/ubuntu:24.04\nCOPY surreal /surreal\nENTRYPOINT ["/surreal"]\n' > /tmp/fork/Containerfile
+          sudo podman build -q -t localhost/fork:v6 /tmp/fork
+          command -v rclone || sudo apt-get install -y -qq rclone
+          umask 077; mkdir -p /tmp/w/{scratch,receipts,remote/bucket}; echo '{"user":"root","password":"root"}' > /tmp/w/creds.json
+          printf '[offsite]\ntype = alias\nremote = /tmp/w/remote\n' > /tmp/w/rclone.conf
+          openssl req -x509 -newkey rsa:3072 -nodes -days 2 -subj /CN=drill -keyout /tmp/w/key.pem -out /tmp/w/cert.pem 2>/dev/null
+      - run: timeout 900 scripts/ci/tikv-drain-fixture.sh -- python3 -u scripts/diag/compare.py
+      - run: timeout 1200 scripts/ci/tikv-drain-fixture.sh -- bash scripts/diag/src.sh
+      - run: DENY_GUESTS_COLDSTART=1 timeout 900 scripts/ci/tikv-drain-fixture.sh -- bash scripts/diag/dst.sh
