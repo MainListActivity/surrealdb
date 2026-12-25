@@ -32,6 +32,7 @@ jobs:
           sed -i 's/^\([[:space:]]*\)\[raftstore\]$/&\nraft-entry-max-size = "32MB"\nsplit-region-check-tick-interval = "1s"/' scripts/native-quota/disposable_tikv_ci.sh
           [ '${{ matrix.tiny }}' != yes ] || sed -i 's/^\[storage\]$/[coprocessor]\nregion-max-size = "2MB"\nregion-split-size = "1MB"\nregion-max-keys = 4000\nregion-split-keys = 2000\n[storage]/' scripts/native-quota/disposable_tikv_ci.sh
           sed -i 's/^memory-usage-limit = "768MB"/memory-usage-limit = "2GB"/' scripts/native-quota/disposable_tikv_ci.sh
+          sed -i '/tikv-$i"/s/docker run --rm -d/docker run -d/' scripts/native-quota/disposable_tikv_ci.sh
           bash scripts/native-quota/disposable_tikv_ci.sh start
       - env:
           SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216"
