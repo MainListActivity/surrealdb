@@ -34,8 +34,11 @@ def unescape(s):
         else: b += s[i].encode(); i += 1
     return bytes(b)
 def locks():
-    t = sh(f"docker exec {STORES[0]} /tikv-ctl --host 127.0.0.1:20160 scan --from z --to zz --limit 400000 --show-cf lock 2>/tmp/ctl.err")
-    keys = [unescape(l[5:].strip()) for l in t.splitlines() if l.startswith("key: ")]
+    t = sh(f"docker exec {STORES[0]} /tikv-ctl --host 127.0.0.1:20160 scan --from z --to zz --limit 20000000 --show-cf lock 2>/tmp/ctl.err")
+    keys, key = [], None  # 每个键都会列出，只有带 lock cf value 的才真有锁
+    for l in t.splitlines():
+        if l.startswith("key: "): key = l[5:].strip()
+        elif "lock cf value" in l: keys.append(unescape(key))
     starts = sorted(bytes.fromhex(r.get("start_key") or "") for r in json.loads(urllib.request.urlopen("http://127.0.0.1:2379/pd/api/v1/regions", timeout=20).read())["regions"])
     if not keys and "ilure" in open("/tmp/ctl.err").read(): return {"锁": -1, "错误": open("/tmp/ctl.err").read()[-200:]}
     return {"锁": len(keys), "涉及分区": len({bisect.bisect_right(starts, k[1:]) for k in keys}), "总分区": len(starts)}
@@ -96,14 +99,15 @@ fails = 0; held_total = 0
 for n in range(ROUNDS):
     cold = n % 2 == 0  # 偶数轮：先者死后才启动后者；奇数轮：两者同时在线（蓝绿切换的样子）
     if n: start(FIRST)
-    if not cold and (SECOND not in live or live[SECOND].p.poll() is not None): start(SECOND)
-    elif SECOND in live and live[SECOND].p.poll() is None: live[SECOND].stop()
+    alive = SECOND in live and live[SECOND].p.poll() is None
+    if cold and alive: live[SECOND].stop()
+    if not cold and not alive: start(SECOND)
     halt, why = threading.Event(), collections.Counter(); th = load(FIRST, halt, why); time.sleep(random.uniform(4, 8))
     live[FIRST].kill(); halt.set(); at = time.time(); held = LOCKS(); [x.join(70) for x in th]
     if cold: start(SECOND)
     halt2, why2 = threading.Event(), collections.Counter(); th2 = load(SECOND, halt2, why2); time.sleep(8); halt2.set(); [x.join(70) for x in th2]
     got = check(SECOND); time.sleep(2); left = LOCKS()
-    held_total += held.get("locks", 0); ok = not (got["丢失"] or got["半截"] or got["索引不符"] or any(got["计数差"])); fails += not ok
+    held_total += held.get("锁", 0); ok = not (got["丢失"] or got["半截"] or got["索引不符"] or any(got["计数差"])); fails += not ok
     out("轮", n=n, 方式="后者停机状态启动" if cold else "两者同时在线", 强杀时留下的锁=held, 核对=got, 接手后的写入={k: v for k, v in why2.items()}, 接手并核对后剩余的锁=left, 通过=ok)
 time.sleep(70); out("总计", 先写=sys.argv[1][-12:], 接手=sys.argv[2][-12:], 轮数=ROUNDS, 不通过=fails, 累计留下的锁=held_total, 清理一轮后剩余=LOCKS(), 最终核对=check(SECOND))
 

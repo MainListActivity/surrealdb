@@ -34,8 +34,11 @@ def unescape(s):
         else: b += s[i].encode(); i += 1
     return bytes(b)
 def locks():
-    t = sh(f"docker exec {STORES[0]} /tikv-ctl --host 127.0.0.1:20160 scan --from z --to zz --limit 400000 --show-cf lock 2>/tmp/ctl.err")
-    keys = [unescape(l[5:].strip()) for l in t.splitlines() if l.startswith("key: ")]
+    t = sh(f"docker exec {STORES[0]} /tikv-ctl --host 127.0.0.1:20160 scan --from z --to zz --limit 20000000 --show-cf lock 2>/tmp/ctl.err")
+    keys, key = [], None  # 每个键都会列出，只有带 lock cf value 的才真有锁
+    for l in t.splitlines():
+        if l.startswith("key: "): key = l[5:].strip()
+        elif "lock cf value" in l: keys.append(unescape(key))
     starts = sorted(bytes.fromhex(r.get("start_key") or "") for r in json.loads(urllib.request.urlopen("http://127.0.0.1:2379/pd/api/v1/regions", timeout=20).read())["regions"])
     if not keys and "ilure" in open("/tmp/ctl.err").read(): return {"锁": -1, "错误": open("/tmp/ctl.err").read()[-200:]}
     return {"锁": len(keys), "涉及分区": len({bisect.bisect_right(starts, k[1:]) for k in keys}), "总分区": len(starts)}
@@ -46,7 +49,12 @@ ON = {"SURREAL_TIKV_LOCK_CLEANUP_INTERVAL": "5s", "SURREAL_TIKV_GC_LIFETIME": "5
 h = Srv(HOLD, "lk", **OFF); h.q("DEFINE NAMESPACE lk; USE NS lk; DEFINE DATABASE lk;", scope=False); h.q("DEFINE TABLE big;")
 rows = lambda n, pad: "INSERT INTO big " + json.dumps([{"id": f"{random.randrange(16**12):012x}", "p": "p" * pad} for _ in range(n)]) + " RETURN NONE;"
 for _ in range(80): r = h.q(rows(600, 1500)); assert r[0]["status"] == "OK", r
-time.sleep(10); count = lambda s: (s.q("SELECT count() FROM big GROUP ALL;")[0]["result"] or [{"count": 0}])[0]["count"]
+time.sleep(10)
+def count(s):
+    for _ in range(40):
+        try: return (s.q("SELECT count() FROM big GROUP ALL;")[0]["result"] or [{"count": 0}])[0]["count"]
+        except Exception as e: out("计数重试", 原因=repr(e)[:160]); time.sleep(2)  # 存储刚恢复时可能暂时不可用
+    raise SystemExit("计数不可读")
 hits = bad = total = 0; delay = 400; longest = 0
 def begin():
     ids = "FOR $i IN 0..6000 { CREATE type::record('big', string::slice(crypto::md5(string::concat($seed, <string>$i)), 0, 12)) SET p = $pad RETURN NONE; };"
