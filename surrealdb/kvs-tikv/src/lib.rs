@@ -96,11 +96,11 @@ fn check_mutation_size(config: &TikvConfig, key_len: usize, val_len: usize) -> R
 
 ///
 /// `rolled_back` says the rollback that follows a failed commit succeeded. The
-/// client resends a prewrite whose reply was lost, so giving up on a lock does
-/// not by itself prove that an earlier attempt applied nothing; a rollback the
-/// cluster accepted does. Without that proof the outcome is unknown.
+/// client resends a request whose reply was lost, so giving up on a lock or a
+/// region does not by itself prove that an earlier attempt applied nothing; a
+/// rollback the cluster accepted does. Without that proof the outcome is unknown.
 fn commit_error(e: tikv::Error, rolled_back: bool) -> Error {
-	if !rolled_back && reports_lock(&e) {
+	if !rolled_back && leaves_outcome_open(&e) {
 		return Error::CommitOutcomeUnknown(e.to_string());
 	}
 	// `UndeterminedError` is the client's own verdict, but it only sets it for
@@ -122,12 +122,19 @@ fn commit_error(e: tikv::Error, rolled_back: bool) -> Error {
 	}
 }
 
-/// Whether a failure is, or contains, a lock that could not be resolved.
-fn reports_lock(e: &tikv::Error) -> bool {
+/// Whether a failure is, or contains, one that does not say what became of an
+/// earlier attempt: a lock that could not be resolved, or a region that kept
+/// being unavailable after a request whose reply may have been lost.
+fn leaves_outcome_open(e: &tikv::Error) -> bool {
 	if let tikv::Error::MultipleKeyErrors(errs) | tikv::Error::ExtractedErrors(errs) = e {
-		return errs.iter().any(reports_lock);
+		return errs.iter().any(leaves_outcome_open);
 	}
-	matches!(e, tikv::Error::ResolveLockError(_))
+	matches!(
+		e,
+		tikv::Error::ResolveLockError(_)
+			| tikv::Error::RegionError(_)
+			| tikv::Error::LeaderNotFound { .. }
+	)
 }
 
 /// Classify a batch of per-key errors, each already converted by `kvs_error`.
@@ -2218,6 +2225,17 @@ mod tests {
 			let classified = commit_error(err, false);
 			assert!(matches!(classified, Error::CommitOutcomeUnknown(_)), "got {classified:?}");
 		}
+	}
+
+	#[test]
+	fn an_unavailable_region_leaves_the_outcome_open_unless_rolled_back() {
+		let region = || tikv::Error::RegionError(Box::default());
+		for err in [region(), tikv::Error::ExtractedErrors(vec![region()])] {
+			let classified = commit_error(err, false);
+			assert!(matches!(classified, Error::CommitOutcomeUnknown(_)), "got {classified:?}");
+		}
+		let classified = commit_error(region(), true);
+		assert!(!matches!(classified, Error::CommitOutcomeUnknown(_)), "got {classified:?}");
 	}
 
 	#[test]
