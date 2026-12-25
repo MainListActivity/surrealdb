@@ -43,16 +43,16 @@ def work(slot, shape):
 def mem():
     x = vm("systemctl show sone -p MemoryCurrent -p MemoryPeak -p NRestarts | xargs"); d = dict(y.split("=") for y in x.split()); return {"now_mb": int(d["MemoryCurrent"]) >> 20 if d["MemoryCurrent"].isdigit() else -1, "peak_mb": int(d["MemoryPeak"]) >> 20 if d.get("MemoryPeak", "").isdigit() else -1, "restarts": int(d["NRestarts"])}
 th = [threading.Thread(target=work, args=(s, "three" if s < 9 else "count" if s < 13 else "big"), daemon=True) for s in range(18)]
-[x.start() for x in th]; time.sleep(8); out("start", regions=regions(), mem=mem(), ok=sum(v[1] == "ok" for v in state.values()))
+[x.start() for x in th]; time.sleep(8); out("start", regions=regions(), mem=mem(), ok=sum(v[1] == "ok" for v in list(state.values())))
 for lap in range(ROUNDS):
     down = random.choice(DOWN)
     vm(f"kill -{'9' if MODE=='kill' else '15'} $(cat /var/tmp/one/tikv.pid); while kill -0 $(cat /var/tmp/one/tikv.pid) 2>/dev/null; do sleep .1; done; sleep {down}; bash {S}/one/tikv.sh {S}")
-    t0 = time.time(); base = sum(v[1] == "ok" for v in state.values()); back = None
+    t0 = time.time(); base = sum(v[1] == "ok" for v in list(state.values())); back = None
     while time.time() - t0 < 25:
         time.sleep(1)
-        if back is None and sum(v[1] == "ok" for v in state.values()) > base + 15: back = round(time.time() - t0)
+        if back is None and sum(v[1] == "ok" for v in list(state.values())) > base + 15: back = round(time.time() - t0)
     old = [round(time.time() - x) for x in infl.values() if time.time() - x > 15]
-    out("lap", lap=lap, down=down, writes_back_after=back, stuck_over_15s=len(old), oldest=max(old, default=0), mem_restarts=mem(), regions=regions(), ok=sum(v[1] == "ok" for v in state.values()))
+    out("lap", lap=lap, down=down, writes_back_after=back, stuck_over_15s=len(old), oldest=max(old, default=0), mem_restarts=mem(), regions=regions(), ok=sum(v[1] == "ok" for v in list(state.values())))
 t0 = time.time(); halt.set(); [x.join(max(0.1, 60 - (time.time() - t0))) for x in th]
 out("drained", still_waiting=len(infl), mem=mem(), longest=round(longest[0]))
 def read(t):
@@ -70,7 +70,7 @@ for s in ("three", "big", "count"):
     size = 30 if s == "big" else 1
     full = (lambda i: i in ap) if s == "count" else (lambda i: all(have[t][i] == size for t in T[s]))
     any_ = (lambda i: i in ap) if s == "count" else (lambda i: any(have[t][i] for t in T[s]))
-    g = collections.defaultdict(list); [g[v[1]].append(i) for i, v in state.items() if v[0] == s]
+    g = collections.defaultdict(list); [g[v[1]].append(i) for i, v in list(state.items()) if v[0] == s]
     out("total", shape=s, acknowledged=len(g["ok"]), missing=sum(not full(i) for i in g["ok"]), refused=len(g["refused"]), refused_present=sum(any_(i) for i in g["refused"]), open=len(g["open"]), open_partial=sum(any_(i) and not full(i) for i in g["open"]))
 out("counters", pairs=[[n, sum(x[1] == int(k) for x in inc)] for k, n in read("SELECT VALUE [<string>record::id(id), n] FROM ctr;")], mem=mem(), why=dict(why.most_common(8)))
 
