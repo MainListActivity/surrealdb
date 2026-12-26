@@ -1,37 +1,272 @@
-name: Temporary cost check
+name: Temporary runtime check
 on:
   push:
-    branches: [test/cost-20261225]
+    branches: [test/bun145-20261225]
 permissions:
   contents: read
-  actions: read
+env:
+  RUN_DELIVERY_DRY_RUN: "1"
 jobs:
-  cost:
-    runs-on: ubuntu-24.04-arm
+  part:
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix: { part: [server] }
+      matrix: { part: [s1, s2, s3, s4, other, fork] }
+    defaults: { run: { shell: "bash -euo pipefail {0}" } }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with: { persist-credentials: false }
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with: { persist-credentials: false, repository: MainListActivity/surreal_ck, ref: 234c69c8bc587ac4b7f22019efcf51f8123d14e7, path: app }
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with: { name: cli-arm64, path: /tmp/art, run-id: 51840981556, github-token: "${{ github.token }}" }
+        with: { persist-credentials: false, repository: MainListActivity/surreal_ck, ref: 74dad20b466ca10fd668b69a3f1f2fa8a6f23d59, fetch-depth: 0 }
       - run: |
-          npm i -g bun@1.3.11 "$(node -p 'require("./app/package.json").packageManager.split("+")[0]')" >/dev/null 2>&1; bun --version
-          ls /tmp/art; mkdir /tmp/v; tar -xzf /tmp/art/*.tgz -C /tmp/v; /tmp/v/surreal version
-          cd app; pnpm install --frozen-lockfile >/tmp/i.log 2>&1 || { tail -20 /tmp/i.log; exit 1; }
-      - if: matrix.part == 'server'
+          curl -sfL -o /tmp/b.zip https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+          curl -sfL https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/SHASUMS256.txt | grep ' bun-linux-x64.zip$' | sed 's# .*#  /tmp/b.zip#' | sha256sum -c -
+          mkdir -p "$HOME/bunbin"; unzip -qj /tmp/b.zip -d "$HOME/bunbin"; ln -s bun "$HOME/bunbin/bunx"; echo "$HOME/bunbin" >> "$GITHUB_PATH"; "$HOME/bunbin/bun" --version
+          corepack enable; corepack prepare pnpm@10.32.1 --activate; pnpm install --frozen-lockfile >/tmp/i.log 2>&1 || { tail -30 /tmp/i.log; exit 1; }
+      - uses: ./.github/actions/setup-fork
+      - name: Verify shard completeness
+        if: startsWith(matrix.part, 's')
+        run: node scripts/ci/shard-server-tests.mjs --check --of 4
+      - name: 安装存证回归使用的 FFmpeg（仅片 1：ffmpeg 依赖文件按亲和规则全部落在片 1）
+        if: matrix.part == 's1'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install pinned LiveKit server binary
+        if: startsWith(matrix.part, 's')
+        # 真实跨进程重启回归需要真实 LiveKit 上游（signal-only 在场链）。
+        # 单二进制、sha256 固定校验防供应链替换，与 caddy/tikv 同一钉版约定。
         run: |
-          cd app; python3 ../scripts/drain-evidence/cost.py; cp ../scripts/drain-evidence/export-cost.ts server/
-          BUN_JSC_useDFGJIT=0 bun -e 'const j=require("bun:jsc"); function f(a){let s=0;for(let i=0;i<300;i++)s+=i%a;return s}; for(let i=0;i<20000;i++)f(i%7+1); console.log("off", j.numberOfDFGCompiles(f))'
-          for k in 1 2 3; do for m in 1 0; do export BUN_JSC_useDFGJIT=$m; echo "== DFG=$m rep=$k"
-            (cd server; bun export-cost.ts)
-            bun --no-env-file server/scripts/bench-startup-memory.ts --sizes 10 --duration-ms 90000 --binary /tmp/v/surreal --output /tmp/out-$m-$k 2>&1 | grep -E '"case"|rror|BUN_JSC' | cut -c1-300
-            [ $k != 1 ] || grep -hv memory-profile /tmp/out-$m-$k/*.log | cut -c1-200 | sed -E 's/[0-9]+/N/g' | sort | uniq -c | sort -rn | head -12
-          done; done
-      - if: matrix.part == 'suite'
+          set -euo pipefail
+          curl -sfL -o /tmp/livekit.tgz "https://github.com/livekit/livekit/releases/download/v1.9.0/livekit_1.9.0_linux_amd64.tar.gz"
+          echo "dd6da23f3fab72cc75993ec3a6a579acee075e292a0c46d8d880698d1a397ac5  /tmp/livekit.tgz" | sha256sum -c -
+          tar -xzf /tmp/livekit.tgz -C /tmp livekit-server
+          /tmp/livekit-server --version
+      - name: Test server shard
+        if: startsWith(matrix.part, 's')
+        env:
+          PART: ${{ matrix.part }}
+          RUN_DELIVERY_DRY_RUN: "1"
+          LIVEKIT_BIN: /tmp/livekit-server
+          # meeting-sfu.test.ts 读取另一个变量名；缺失会静默跳过真实 LiveKit 用例。
+          LIVEKIT_SERVER_BIN: /tmp/livekit-server
         run: |
-          cd app/server; for k in 1 2; do for m in 1 0; do export BUN_JSC_useDFGJIT=$m; echo "== DFG=$m rep=$k"; /usr/bin/time -f 'suite wall %e user %U sys %S maxrss %M' pnpm test >/tmp/t.log 2>/tmp/e.log || true; tail -1 /tmp/e.log; grep -hE '^ *[0-9]+ (pass|fail|skip)' /tmp/t.log /tmp/e.log; grep -hE '^\(fail\)' /tmp/t.log /tmp/e.log | head -8; done; done
+          set -euo pipefail
+          cd server
+          files="$(SH=${PART#s}; node ../scripts/ci/shard-server-tests.mjs --shard ${SH} --of 4)"
+          # 与 package.json test 脚本同一 preload 约定；文件清单由分片器给出（覆盖等价性由上面的 --check 保证）。
+          bun test $files --preload ./test/setup-env.ts 2>&1 | tee /tmp/t.log | tail -400
+      - name: Test non-server packages
+        if: matrix.part == 'other'
+        env:
+          RUN_DELIVERY_DRY_RUN: "1"
+        run: |
+          set -euo pipefail
+          pnpm --filter @surreal-ck/web test
+          pnpm --filter @surreal-ck/shared test
+          pnpm --filter @surreal-ck/ops test
+          pnpm --filter @surreal-ck/marketing test
+          pnpm --filter deployer test
+      - name: Verify previous checkout backend against installed migration 102
+        if: !cancelled() && matrix.part == 'fork'
+        run: |
+          set -euo pipefail
+          # The parent that supplied checkout before the cutover. Use its actual routes and schema loader.
+          old_backend=cc84a8c2702ef6729e10d0d42d470ea7c301d2eb
+          git merge-base --is-ancestor "$old_backend" HEAD
+          legacy="$RUNNER_TEMP/paddle-checkout-before-102"
+          git worktree add --detach "$legacy" "$old_backend"
+          trap 'git worktree remove --force "$legacy"' EXIT
+          pnpm --dir "$legacy" install --prefer-offline --frozen-lockfile
+          PADDLE_LEGACY_CHECKOUT_BASE_DIR="$legacy" \
+            pnpm --filter @surreal-ck/server exec bun test \
+              ./src/billing/paddle-legacy-checkout-rollback.integration.test.ts --preload ./test/setup-env.ts
+      - name: Check new migrations against seeded existing data on company fork
+        if: !cancelled() && matrix.part == 'fork'
+        run: |
+          git fetch -q origin "main" 2>/dev/null || true
+          node scripts/ci/check-migration-existing-data.mjs "origin/main"
+      - name: 债权整链离线回归（CLAIMSE2E）
+        if: !cancelled() && matrix.part == 'fork'
+        id: claimse2e
+        run: |
+          env -i PATH="$PATH" HOME="$HOME" SURREAL_BINARY="$SURREAL_BINARY" \
+            RUN_LOCAL_SURREALDB_CLAIMS_CHAIN_TESTS=1 CLAIMSE2E_RESULT="$RUNNER_TEMP/CLAIMSE2E.json" \
+            pnpm --filter @surreal-ck/web exec bun --no-env-file test ./src/lib/claims-chain-offline.integration.test.ts
+      - name: Test bankruptcy lifecycle, distribution, Paddle Billing and legal operations against the company fork
+        if: !cancelled() && matrix.part == 'fork'
+        env:
+          RUN_LOCAL_SURREALDB_TESTS: "1"
+          LOCAL_SURREAL_URL: ws://127.0.0.1:18000/rpc
+          LOCAL_SURREAL_ROOT_USER: fixture
+        run: |
+          set -euo pipefail
+          "$SURREAL_BINARY" validate shared/sql/workspace-template/081-estate-assets-and-distribution.surql
+          "$SURREAL_BINARY" validate shared/sql/workspace-template/082-meeting-notes.surql
+          "$SURREAL_BINARY" validate shared/sql/workspace-template/084-reorg-execution-and-supplemental-distribution.surql
+          "$SURREAL_BINARY" validate shared/sql/workspace-template/085-conversion-deposit-and-dossier-audit.surql
+          "$SURREAL_BINARY" validate shared/sql/workspace-template/087-observer-aggregate-portal.surql
+          "$SURREAL_BINARY" validate shared/sql/workspace-template/092-hosted-workspace-read-only.surql
+          "$SURREAL_BINARY" validate shared/sql/workspace-template/093-casework-display-metadata.surql
+          "$SURREAL_BINARY" validate shared/sql/workspace-template/096-roster-receipt-tally.surql
+          "$SURREAL_BINARY" validate shared/sql/system/053-paddle-billing-webhook.surql
+          "$SURREAL_BINARY" validate shared/sql/system/056-paddle-hosted-workspace-quota.surql
+          "$SURREAL_BINARY" validate shared/sql/system/057-paddle-billing-country.surql
+          "$SURREAL_BINARY" validate shared/sql/system/095-paddle-sandbox-change-attempt.surql
+          "$SURREAL_BINARY" validate shared/sql/system/058-paddle-hosted-self-claim.surql
+          "$SURREAL_BINARY" validate shared/sql/system/059-ops-legal-billing.surql
+          "$SURREAL_BINARY" validate shared/sql/system/060-delivery-order.surql
+          "$SURREAL_BINARY" validate shared/sql/system/061-delivery-license-renewal.surql
+          "$SURREAL_BINARY" validate shared/sql/system/062-paddle-live-auto-provision.surql
+          "$SURREAL_BINARY" validate shared/sql/system/063-delivery-upgrade.surql
+          "$SURREAL_BINARY" validate shared/sql/system/064-delivery-pull-agent.surql
+          "$SURREAL_BINARY" validate shared/sql/system/067-paddle-pending-claim-alert.surql
+          "$SURREAL_BINARY" validate shared/sql/system/068-pro-trial-r2.surql
+          "$SURREAL_BINARY" validate shared/sql/system/069-pro-trial-jobs.surql
+          "$SURREAL_BINARY" validate shared/sql/system/070-paddle-chargeback-alert.surql
+          "$SURREAL_BINARY" validate shared/sql/system/071-workspace-provisioning-ownership.surql
+          "$SURREAL_BINARY" validate shared/sql/system/072-hosted-workspace-write-state.surql
+          "$SURREAL_BINARY" validate shared/sql/system/073-provisioning-compensation-audit.surql
+          "$SURREAL_BINARY" validate shared/sql/system/074-csp-report-aggregate.surql
+          "$SURREAL_BINARY" validate shared/sql/system/075-product-display-names.surql
+          pnpm --filter @surreal-ck/shared exec bun test ./sql/workspace-template/index.test.ts
+          export LOCAL_SURREAL_ROOT_PASS="$(openssl rand -hex 24)"
+          "$SURREAL_BINARY" start --no-banner --log none --allow-all --bind 127.0.0.1:18000 \
+            --user "$LOCAL_SURREAL_ROOT_USER" --pass "$LOCAL_SURREAL_ROOT_PASS" memory >/dev/null 2>&1 &
+          fork_pid=$!
+          trap 'kill "$fork_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..100}; do
+            if curl -fsS http://127.0.0.1:18000/health >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          curl -fsS http://127.0.0.1:18000/health >/dev/null
+          pnpm --filter @surreal-ck/server exec bun test ./src/db/root-session-pool-live.integration.test.ts --preload ./test/setup-env.ts
+          pnpm --filter @surreal-ck/server exec bun test ./src/db/quota-plan-seed.integration.test.ts \
+            ./src/db/workspace-read-only.integration.test.ts \
+            ./src/db/meeting-notes.integration.test.ts ./src/billing/paddle-webhook.integration.test.ts ./src/billing/paddle-billing-country.integration.test.ts \
+            ./src/billing/paddle-single-workspace-checkout.integration.test.ts \
+            ./src/billing/workspace-billing.integration.test.ts ./src/billing/paddle-subscription-change-scope.integration.test.ts \
+            ./src/billing/paddle-period-end-change.integration.test.ts ./src/ops/legal-billing.integration.test.ts \
+            ./src/delivery/delivery-order.integration.test.ts ./src/ai/delivery.integration.test.ts \
+            --preload ./test/setup-env.ts
+          # 到期管理员的登录、切换、续期与回执角色真库回归（自起内存库）。
+          RUN_LOCAL_SURREALDB_W5_RECEIPT_PROTOTYPE=1 \
+            pnpm --filter @surreal-ck/server exec bun test ./src/workspaces/workspace-selection-receipts.integration.test.ts \
+              --preload ./test/setup-env.ts --timeout 60000
+          # 成员撤权：本库、受保护索引、提醒同事务，验证回滚/重加与配额。
+          RUN_LOCAL_SURREALDB_MEMBER_REJOIN_TESTS=1 \
+            pnpm --filter @surreal-ck/server exec bun test ./src/workspaces/member-rejoin.integration.test.ts \
+              --preload ./test/setup-env.ts --timeout 60000
+          # 启动流程待绑定邀请（#1046 回归）：空 subject 绑定、选择器可见、停用拒绝。
+          RUN_LOCAL_SURREALDB_STARTUP_BIND_TESTS=1 \
+            pnpm --filter @surreal-ck/server exec bun test ./src/workspaces/startup-bind.integration.test.ts \
+              --preload ./test/setup-env.ts --timeout 60000
+          # VER/VO 验收证据链：虚拟员工与办公室集成测试纳入质量门，防止证据腐朽（claims 教训）。
+          # office-domain/daily-claims-risk/office-vertical/claims-risk-dispatcher 用 18000 共享实例；
+          # employee-trigger-runtime 系列用 SURREAL_BINARY 自起独立内存库。
+          pnpm --filter @surreal-ck/server exec bun test ./src/db/office-domain.integration.test.ts \
+            ./src/db/daily-claims-risk.integration.test.ts ./ai/office/office-vertical.integration.test.ts \
+            ./ai/office/claims-risk-dispatcher.integration.test.ts ./ai/office/employee-trigger-runtime.integration.test.ts \
+            ./ai/office/employee-trigger-runtime.ver04.integration.test.ts ./ai/office/employee-trigger-runtime.ver05.integration.test.ts \
+            ./ai/office/employee-trigger-runtime.ver06.integration.test.ts ./ai/office/employee-trigger-runtime.ver06-shutdown-gate.integration.test.ts \
+            ./ai/office/workspace-template-reapply.integration.test.ts \
+            --preload ./test/setup-env.ts
+          pnpm --filter @surreal-ck/web exec bun test ./src/lib/write-conflict.integration.test.ts ./src/lib/claims-interest.integration.test.ts \
+            ./src/lib/claims-reconcile.integration.test.ts ./src/lib/claims-multidim-sync.integration.test.ts \
+            ./src/lib/meeting/meeting-notes.integration.test.ts ./src/lib/case-dossier-export.test.ts \
+            ./src/features/observer/observer-api.integration.test.ts
+          # 自起内存库：每张核心表与模板包表逐列改一格并读回，新表自动纳入。
+          pnpm --filter @surreal-ck/web exec bun test ./src/lib/system-table-edit.integration.test.ts
+          RUN_LOCAL_SURREALDB_PROPOSAL_WRITE_TESTS=1 \
+            pnpm --filter @surreal-ck/server exec bun test ./src/ai/proposal-write.integration.test.ts --preload ./test/setup-env.ts
+          # 运营控制台归档筛选 + keyset 翻页的真库回归（自起内存库，不依赖 18000 共享实例）：
+          # 该测试覆盖 /ops/ 配额动作验收的 archived/keyset 分页行为，必须留在质量门内防朽。
+          pnpm --filter @surreal-ck/server exec bun test ./src/quota/quota-ops-console-search.integration.test.ts \
+            --preload ./test/setup-env.ts
+          # 配额生命周期真库回归（自起内存库）：含「清空 billing account 被拒」等确定性拒绝路径。
+          # --timeout 60000：beforeAll 要跑全部 system 迁移 + 计划种子，远超默认 5s 钩子上限。
+          RUN_LOCAL_SURREALDB_QUOTA_LIFECYCLE_TESTS=1 \
+            pnpm --filter @surreal-ck/server exec bun test ./src/quota/subscription-lifecycle.integration.test.ts \
+            --preload ./test/setup-env.ts --timeout 60000
+          # 测试主体与法律保留期清理真库回归（自起内存库，复用已导出的 RUN_LOCAL_SURREALDB_TEST_SUBJECT_TESTS=1）。
+          pnpm --filter @surreal-ck/server exec bun test ./src/test-subjects/reaper.integration.test.ts \
+            --preload ./test/setup-env.ts --timeout 60000
+          # 配额控制面 worker 存活性与看门狗真库回归（自起 rocksdb 引擎并验证重启恢复与心跳落库）。
+          RUN_LOCAL_SURREALDB_QUOTA_LIFECYCLE_TESTS=1 \
+            pnpm --filter @surreal-ck/server exec bun test ./src/quota/worker-liveness.integration.test.ts \
+            --preload ./test/setup-env.ts --timeout 240000
+      - name: Cache pinned PD/TiKV binaries
+        if: !cancelled() && matrix.part == 'fork'
+        id: tikv-bin-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            /tmp/pd-server
+            /tmp/tikv-server
+          key: pd-tikv-v8.5.0-linux-amd64-v1
+      - name: TiKV+drain 开通与 WSS 到期回归（排水配置与生产一致）
+        if: !cancelled() && matrix.part == 'fork'
+        # 只给生产口径的 TiKV/RocksDB 夹具用 v5；SURREAL_BINARY 仍留给前半段的旧 memory 兼容。
+        run: |
+          set -euo pipefail
+          export FORK_BINARY="$RUNNER_TEMP/surreal-fork-tikv"
+          scripts/ci/extract-production-fork.sh "$FORK_BINARY"
+          export FORK_EXPECTED_COMMIT="$(python3 -B scripts/ci/production-fork.py get commit)"
+          printf 'SURREAL_TIKV_FORK_BINARY=%s\nFORK_EXPECTED_COMMIT=%s\n' "$FORK_BINARY" "$FORK_EXPECTED_COMMIT" >> "$GITHUB_ENV"
+          if [ "no" != "true" ]; then
+            curl -sfL -o /tmp/pd.tgz "https://tiup-mirrors.pingcap.com/pd-v8.5.0-linux-amd64.tar.gz"
+            echo "40069970172f0aa14e655a2d5af09aae79c0688fedc47abdae84d7fd9ec34903  /tmp/pd.tgz" | sha256sum -c -
+            tar -xzf /tmp/pd.tgz -C /tmp pd-server
+            curl -sfL -o /tmp/tikv.tgz "https://tiup-mirrors.pingcap.com/tikv-v8.5.0-linux-amd64.tar.gz"
+            echo "bc1266b5a5a82dea39c75f93f84b2d5118b73ad5a82a3f43a370e9f4264257eb  /tmp/tikv.tgz" | sha256sum -c -
+            tar -xzf /tmp/tikv.tgz -C /tmp tikv-server
+          fi
+          # 缓存命中同样校验解压二进制 sha256——缓存投毒与供应链替换同一威胁模型
+          echo "6cfbad02195273ff9953c170c2a476e49cde958f37712a6c38b012d9749a9aac  /tmp/pd-server" | sha256sum -c -
+          echo "8db87da89a54baf8034e7dbbaca6dc0fca9ed1f2a3041e03eaabff402bebd38b  /tmp/tikv-server" | sha256sum -c -
+          chmod +x scripts/ci/tikv-drain-fixture.sh
+          export PD_BINARY=/tmp/pd-server TIKV_BINARY=/tmp/tikv-server
+          cd server
+          # 两个文件各占独立夹具实例：system 迁移不可在同一 keyspace 重复应用。
+          ../scripts/ci/tikv-drain-fixture.sh -- bash -euo pipefail -c '
+            env RUN_LOCAL_SURREALDB_WORKSPACE_PROVISIONING_TESTS=1 SURREAL_PROVISIONING_TIKV=1 CLAIMS_DISPOSABLE_TIKV=1 \
+              bun test ./src/workspaces/create-workspace.integration.test.ts ./src/claims-portal/attachment-crash.integration.test.ts --preload ./test/setup-env.ts --timeout 60000
+          '
+          ../scripts/ci/tikv-drain-fixture.sh -- env \
+            RUN_LOCAL_SURREALDB_TEST_SUBJECT_TESTS=1 SURREAL_TEST_KIT_TIKV=1 \
+            bun test ./src/test-kit/service.integration.test.ts --preload ./test/setup-env.ts --timeout 150000
+          # 生产阶段 A 门禁：fork 以渲染器完整能力串（含 --deny-guests）启动，
+          # origin 必须从空 TiKV keyspace 完成 production 冷启动；不得只测浏览器/OIDC 路径。
+          DENY_GUESTS_COLDSTART=1 ../scripts/ci/tikv-drain-fixture.sh -- env \
+            RUN_LOCAL_SURREALDB_DENY_GUESTS_COLDSTART_TESTS=1 \
+            bun test ./src/startup-deny-guests.integration.test.ts --preload ./test/setup-env.ts --timeout 300000
+          # 启动期 db 退避等待门禁：先起 origin 后起 db 自愈 + 不兼容硬失败。
+          # fork 单进程 rocksdb 后端（生产认证后端），不经 tikv 夹具。
+          env RUN_LOCAL_STARTUP_DB_WAIT_TESTS=1 \
+            bun test ./src/startup-db-wait.integration.test.ts --preload ./test/setup-env.ts --timeout 300000
+
+          node --test ../scripts/qa/wss-expiry.test.mjs
+          WSS_EXPIRY_TLS=1 ../scripts/ci/tikv-drain-fixture.sh -- node ../scripts/ci/wss-expiry-fixture.mjs
+
+          # 系统库迁移租约并发：两个独立 origin 共用同一个 TiKV 库。
+          # 生产靠启动迁移租约排他；本用例证明租约回收后旧进程不能写回旧版本。
+          ../scripts/ci/tikv-drain-fixture.sh -- env \
+            RUN_LOCAL_SURREALDB_MIGRATION_LEASE_TESTS=1 \
+            SURREAL_ROOT_USER=root SURREAL_ROOT_PASS=root \
+            bun test ./src/db/system-schema-lease.integration.test.ts \
+              --preload ./test/setup-env.ts --timeout 900000
+      - name: 付款队列 TiKV（独立冷建库一次，六个业务用例复用）
+        if: !cancelled() && matrix.part == 'fork'
+        working-directory: server
+        env:
+          PD_BINARY: /tmp/pd-server
+          TIKV_BINARY: /tmp/tikv-server
+        run: |
+          set -euo pipefail
+          export FORK_BINARY="$SURREAL_TIKV_FORK_BINARY"
+          # 前一夹具已退出；本夹具独占 PD/TiKV/Surreal 进程与数据目录，失败也由 EXIT trap 清理。
+          ../scripts/ci/tikv-drain-fixture.sh -- bash -euo pipefail -c '
+            export PADDLE_EVENT_QUEUE_TIKV_NAMESPACE="paddle_queue_ci_$(openssl rand -hex 10)"
+            timeout --kill-after=10s 180s bun --no-env-file --preload ./test/setup-env.ts ./test/paddle-event-queue-fixture.ts
+            env RUN_LOCAL_SURREALDB_TESTS=1 LOCAL_SURREAL_ROOT_USER=root LOCAL_SURREAL_ROOT_PASS=root \
+              LOCAL_SURREAL_URL="ws://${SURREAL_PROVISIONING_TIKV_HTTP#http://}/rpc" \
+              bun test ./src/billing/paddle-webhook.integration.test.ts --preload ./test/setup-env.ts \
+                --test-name-pattern "付款队列 lane："
+          '
