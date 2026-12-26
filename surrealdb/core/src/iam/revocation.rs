@@ -467,18 +467,15 @@ mod tests {
 		assert_ne!(first.generation, second.generation);
 		assert!(session_matches_revocation(&session, &second));
 		assert_eq!(verify_session_stamp(&ds, &session).await.unwrap(), false);
-		assert_eq!(session_postdates_revocations(&ds, &session, &principal).await.unwrap(), false);
+		assert!(!session_postdates_revocations(&ds, &session, &principal).await.unwrap());
 		// A session authenticated after both mismatches the first fact, but
 		// the store still vouches for it.
 		let mut renewed = record_session();
 		stamp_session(&ds, &mut renewed, IssueTime::NotApplicable).await.unwrap();
 		assert!(session_matches_revocation(&renewed, &first));
-		assert_eq!(session_postdates_revocations(&ds, &renewed, &principal).await.unwrap(), true);
+		assert!(session_postdates_revocations(&ds, &renewed, &principal).await.unwrap());
 		// Nothing vouches for a session that carries no stamp.
-		assert_eq!(
-			session_postdates_revocations(&ds, &record_session(), &principal).await.unwrap(),
-			false
-		);
+		assert!(!session_postdates_revocations(&ds, &record_session(), &principal).await.unwrap());
 	}
 
 	#[tokio::test]

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use chrono::Utc;
 use futures::FutureExt;
 #[cfg(feature = "kv-mem")]
@@ -82,10 +82,8 @@ async fn new_distributed_index_test_ds() -> Result<(Arc<Datastore>, Datastore, S
 }
 
 async fn execute_all(ds: &Datastore, session: &Session, sql: &str) -> Result<()> {
-	let started = Instant::now();
-	let detail = || format!("index test statement after {:?}: {sql}", started.elapsed());
-	for result in ds.execute(sql, session, None).await.with_context(detail)? {
-		result.result.with_context(detail)?;
+	for result in ds.execute(sql, session, None).await? {
+		result.result?;
 	}
 	Ok(())
 }
@@ -24207,19 +24205,24 @@ async fn assert_timed_out_blocking_rebuild_hands_its_build_to_passes(
 	tx.ensure_ns_db(None, "test", "test").await?;
 	tx.commit().await?;
 	let _scan = super::kind::test_sink::set_scan_batch(ds.id(), 4);
-	// Small statements, each well inside the query timeout.
-	for at in (0..40_000).step_by(1_000) {
-		execute_all(
-			&ds,
-			&session,
-			&format!(
-				"INSERT INTO t (array::range({at}, {to}).map(|$i| {{ id: $i, n: $i % 7 }})) RETURN NONE;",
-				to = at + 1_000
-			),
-		)
-		.await?;
+	// The 1s deadline also applies to setup. Keep every INSERT small on a busy
+	// runner, without changing the rebuild's deadline, table size or scan batch.
+	const ROWS: usize = 100;
+	for at in (0..40_000).step_by(ROWS) {
+		let to = at + ROWS;
+		let sql = format!(
+			"INSERT INTO t (array::range({at}, {to}).map(|$i| {{ id: $i, n: $i % 7 }})) RETURN NONE;"
+		);
+		let started = Instant::now();
+		execute_all(&ds, &session, &sql)
+			.await
+			.map_err(|e| e.context(format!("after {:?}: {sql}", started.elapsed())))?;
 	}
-	execute_all(&ds, &session, "DEFINE INDEX ix ON t FIELDS n CONCURRENTLY;").await?;
+	let define = "DEFINE INDEX ix ON t FIELDS n CONCURRENTLY;";
+	let started = Instant::now();
+	execute_all(&ds, &session, define)
+		.await
+		.map_err(|e| e.context(format!("after {:?}: {define}", started.elapsed())))?;
 	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
 	let built = index_entry_keys(&ds, "t", "ix").await?;
 
