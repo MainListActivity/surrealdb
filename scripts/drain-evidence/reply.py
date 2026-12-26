@@ -43,6 +43,7 @@ class Through(grpc.GenericRpcHandler):
                 if name == "KvPrewrite" and plan["mode"] and plan["ver"] is None and plan["mark"] in req: plan["ver"] = fields(req)[4][0]
                 if name == "KvCommit" and plan["mode"]:
                     if plan["ver"] == fields(req)[2][0]:
+                        seen["commits"] = seen.get("commits", 0) + 1
                         if plan["store"] is None: plan.update(store=self.n, until=time.time() + 3.5)
                         lose = True
                         if plan["mode"] == "never arrives": ctx.abort(grpc.StatusCode.UNAVAILABLE, "lost before the store")
@@ -92,13 +93,15 @@ def look(g):
     raise SystemExit("unreadable " + str(r)[:400])
 
 
-bad = 0; sums = {}; waits = {}; reads = {}
+injected = {}; bad = 0; sums = {}; waits = {}; reads = {}
 for mode in ("answer lost", "store silent", "never arrives"):
     for n in range(ROUNDS):
         g = uuid.uuid4().hex
-        with lock: plan.update(mode=mode, ver=None, until=0, store=None, mark=g.encode()); seen.update({"answers lost": 0, "rollbacks": 0, "rollback answers": {}})
+        with lock: plan.update(mode=mode, ver=None, until=0, store=None, mark=g.encode()); seen.update({"commits": 0, "answers lost": 0, "rollbacks": 0, "rollback answers": {}})
         t = time.monotonic(); r = write(g); took = round(time.monotonic() - t, 1)
         with lock: plan.update(mode=None); info = json.loads(json.dumps(seen))
+        if info["commits"] and (mode == "never arrives" or info["answers lost"]):
+            injected[mode] = injected.get(mode, 0) + 1
         err = next((str(x["result"]) for x in r if x["status"] != "OK" and "not executed" not in str(x["result"])), "OK")
         t = time.monotonic(); tries = 0
         while any(x["status"] != "OK" for x in db.sql("UPDATE ctr:0 SET n += 0 RETURN NONE;", check=False)): tries += 1; time.sleep(.05)
@@ -125,4 +128,11 @@ later = {}
 for g, (mode, rows) in told.items():
     r = look(g)[:7]; k = f"{mode}: " + ("仍只有一部分" if len(set(r)) > 1 else "一致") + ("" if r == rows else "（与当时不同）"); later[k] = later.get(k, 0) + 1
 out("total", label=LABEL, rounds_each=ROUNDS, result=sums, next_writer_seconds={k: [sorted(v)[len(v) // 2], max(v)] for k, v in waits.items()}, next_reader_seconds={k: [sorted(v)[len(v) // 2], max(v)] for k, v in reads.items()}, after_100_seconds=later, regions=regions())
-db.stop(); os._exit(0 if not bad else 9)
+out("coverage", injected=injected)
+t = time.monotonic()
+db.stop()
+out("stop", seconds=time.monotonic()-t, rc=db.process.returncode)
+assert db.process.returncode == 0 and time.monotonic()-t < 30
+assert len(injected) == 3 and min(injected.values()) == ROUNDS
+assert not bad and not any("仍只有一部分" in k for k in later)
+os._exit(0)

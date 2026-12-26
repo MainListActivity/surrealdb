@@ -16,7 +16,36 @@ class S:
         raise SystemExit("not ready")
     def q(self, t, timeout=120, scope=True):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
-        try: c.request("POST", "/sql", t.encode(), H if scope else {k: v for k, v in H.items() if not k.startswith("surreal-")}); return json.loads(c.getresponse().read())
+        try: c.request("POST", "/sql", t.encode(), H if scope else {k: v for k, v in H.items() if not k.startswith("surreal-")})
+        except Exception:
+            c.close()
+            raise
+        try:
+            r = c.getresponse()
+            if t != "SELECT * FROM ent_t;": return json.loads(r.read())
+            if ROWS*SIZE>128*1024**2:
+                error=r.read(4096)
+                assert len(error)<4096 and r.status==200
+                item,=json.loads(error)
+                assert item["status"]=="ERR" and "memory" in str(item["result"]).lower(),item["status"]
+                return [item]
+            buf = b""
+            count = 0
+            start = b""
+            import re
+            ok = False
+            while chunk := r.read(1024*1024):
+                if not start: start = chunk[:200]
+                buf += chunk
+                prefix, _, buf = buf.rpartition(b",")
+                if not prefix:
+                    buf = chunk if not buf else buf
+                count += len(re.findall(rb'"id"\s*:', prefix))
+                ok |= b'"OK"' in prefix
+            count += buf.count(b'"id":')
+            out("HTTP", status=r.status, rows=count, start=str(start[:70]), end=str(buf[-90:]))
+            assert r.status == 200 and count == ROWS and (ok or b'"OK"' in buf) and buf.rstrip().endswith(b'}]')
+            return [{"status": "OK"}]
         finally: c.close()
     def rss(self):
         try: return int(next(l for l in open(f"/proc/{self.p.pid}/status") if l.startswith("VmRSS")).split()[1]) // 1024
@@ -35,6 +64,7 @@ def load():
             except Exception: pass
             time.sleep(.3)
 ts = [threading.Thread(target=load) for _ in range(6)]; t0 = time.time(); [t.start() for t in ts]; [t.join() for t in ts]
+assert s.q("SELECT count() AS n FROM ent_t GROUP ALL;")[0]["result"][0]["n"]==ROWS
 regions = json.loads(urllib.request.urlopen("http://127.0.0.1:2379/pd/api/v1/regions", timeout=20).read())["count"]
 out("装载", 行=ROWS, 每行字节=SIZE, 总MB=ROWS * SIZE // 10**6, 秒=round(time.time() - t0), 分区=regions, 内存保护=TH); s.stop()
 Q = {"总数": "SELECT count() AS value FROM ent_t GROUP ALL LIMIT 1;",
@@ -64,5 +94,6 @@ def run(name, sql, n):
     time.sleep(10); after = s.rss(); halt.set(); [x.join() for x in w]; alive = s.p.poll() is None
     out("查询", 名称=name, 同时=n, 结果=res, 起始MB=base, 峰值MB=peak[0], 结束10秒后MB=after, 进程还在=alive, 旁人请求=other[0], 旁人失败=other[1], 旁人最长秒=round(other[2], 1))
     if alive: s.stop()
-for n in ((1, 2) if ROWS == 77000 else (1, 4)):
-    for k, v in Q.items(): run(k, v, n)
+    assert alive and other[1] == 0 and len(res) == n and all(("memory" in x[0].lower()) if ROWS*SIZE>128*1024**2 else x[0]=="OK" for x in res) and other[0]>0
+for n in (1, 2, 4):
+    run("整表取回", Q["整表取回"], n)
