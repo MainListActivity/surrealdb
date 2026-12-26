@@ -26,15 +26,19 @@ class S:
             buf = b""
             count = 0
             start = b""
+            import re
+            ok = False
             while chunk := r.read(1024*1024):
                 if not start: start = chunk[:200]
                 buf += chunk
                 prefix, _, buf = buf.rpartition(b",")
                 if not prefix:
                     buf = chunk if not buf else buf
-                count += prefix.count(b'"id":')
+                count += len(re.findall(rb'"id"\s*:', prefix))
+                ok |= b'"OK"' in prefix
             count += buf.count(b'"id":')
-            assert r.status == 200 and count == ROWS and b'"OK"' in (start + buf) and buf.endswith(b'}]'), (r.status, count, buf[-100:])
+            out("HTTP", status=r.status, rows=count, start=str(start[:70]), end=str(buf[-90:]))
+            assert r.status == 200 and count == ROWS and (ok or b'"OK"' in buf) and buf.rstrip().endswith(b'}]')
             return [{"status": "OK"}]
         finally: c.close()
     def rss(self):
