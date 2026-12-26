@@ -555,3 +555,41 @@ async fn write_data(
     }
     Ok(keys)
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn ordered_prewrite_timing() -> Result<()> {
+    let _scenario = FailScenario::setup();
+    let client = TransactionClient::new(vec!["127.0.0.1:2379"]).await?;
+    for round in 0..6 {
+        let key = format!("order-{round}");
+        let first = client.begin_optimistic().await?;
+        let second = client.begin_optimistic().await?;
+        let younger = round % 2 == 0;
+        let (mut holder, mut waiter) = if younger { (first,second) } else { (second,first) };
+        holder.put(key.clone(), "holder").await?;
+        waiter.put(key.clone(), "other").await?;
+        let (tx,rx)=std::sync::mpsc::channel();
+        fail::cfg_callback("after-prewrite",move || {
+            tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(750));
+        }).unwrap();
+        let task=tokio::spawn(async move {holder.commit().await});
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let now=std::time::Instant::now();
+        let error=waiter.commit().await.unwrap_err();
+        let elapsed=now.elapsed().as_millis();
+        println!("round={round} younger={younger} elapsed_ms={elapsed} err={error:?}");
+        task.await.unwrap()?;
+        fail::remove("after-prewrite");
+        if younger {assert!(elapsed<650);} else {assert!(elapsed>=650);}
+        let mut retry=client.begin_optimistic().await?;
+        assert_eq!(retry.get(key.clone()).await?.unwrap(),b"holder");
+        retry.put(key.clone(),"final").await?;
+        retry.commit().await?;
+        let mut check=client.begin_optimistic().await?;
+        assert_eq!(check.get(key).await?.unwrap(),b"final");
+        check.rollback().await?;
+        println!("confirmed round={round} application_retries=1");
+    }
+    Ok(())
+}

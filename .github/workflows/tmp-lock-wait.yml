@@ -1,0 +1,22 @@
+name: Transaction scheduling checks
+on:
+  push:
+    branches: [codex/sample-order-8]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  shard5:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: { persist-credentials: false }
+      - run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cp -R vendor/surrealdb-tikv-client "$RUNNER_TEMP/client"
+          bash scripts/native-quota/disposable_tikv_ci.sh start
+          cd "$RUNNER_TEMP/client"
+          CARGO_PROFILE_TEST_DEBUG=0 cargo +1.95.0 test --features integration-tests,fail/failpoints --test failpoint_tests ordered_prewrite_timing -- --nocapture
+      - if: always()
+        run: bash scripts/native-quota/disposable_tikv_ci.sh stop
