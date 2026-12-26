@@ -35,7 +35,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::routing::post;
 use serde_json::json;
 use surrealdb_catalog::providers::NodeProvider;
-use surrealdb_core::iam::revocation::session_matches_revocation;
+use surrealdb_core::iam::revocation::{session_matches_revocation, session_postdates_revocations};
 use surrealdb_core::kvs::Datastore;
 use surrealdb_datastore::triggers::AuthRevocationSignal;
 use surrealdb_datastore::values::auth_revocation::AuthRevocationFact;
@@ -240,21 +240,45 @@ async fn receive_with_key(
 
 /// Close every connection carrying a session the fact matches, answering how
 /// many connections were closed.
-async fn close_matching(rpc: &Arc<RpcState>, fact: &AuthRevocationFact) -> usize {
-	let mut targets = Vec::new();
+///
+/// The heartbeat rescan replays facts that were already pushed, so a fact may
+/// have been superseded by a later revocation of the same principal. A session
+/// authenticated after that later revocation is spared. The store is asked
+/// outside the connection locks, and an answer it cannot give closes the
+/// connection.
+async fn close_matching(
+	ds: &Arc<Datastore>,
+	rpc: &Arc<RpcState>,
+	fact: &AuthRevocationFact,
+) -> usize {
+	let mut candidates = Vec::new();
 	{
 		let connections = rpc.web_sockets.read().await;
 		for ws in connections.values() {
-			let mut hit = false;
+			let mut matched = Vec::new();
 			for (_, session) in ws.sessions.to_vec() {
 				let session = session.read().await;
 				if session_matches_revocation(&session, fact) {
-					hit = true;
-					break;
+					matched.push(session.clone());
 				}
 			}
-			if hit {
-				targets.push(Arc::clone(ws));
+			if !matched.is_empty() {
+				candidates.push((Arc::clone(ws), matched));
+			}
+		}
+	}
+	let mut targets = Vec::new();
+	for (ws, sessions) in candidates {
+		for session in &sessions {
+			let spared = session_postdates_revocations(ds, session, &fact.principal)
+				.await
+				.unwrap_or_else(|err| {
+					warn!(error = %err, "auth revocation: cannot confirm a session, closing it");
+					false
+				});
+			if !spared {
+				targets.push(ws);
+				break;
 			}
 		}
 	}
@@ -297,7 +321,7 @@ async fn close_all(rpc: &Arc<RpcState>) {
 /// the fast path; the heartbeat-triggered rescan lands here too.
 async fn apply_facts(ds: &Arc<Datastore>, rpc: &Arc<RpcState>, facts: &[AuthRevocationFact]) {
 	for fact in facts {
-		let closed = close_matching(rpc, fact).await;
+		let closed = close_matching(ds, rpc, fact).await;
 		info!(
 			revocation = %fact.id,
 			ns = %fact.ns,
@@ -307,7 +331,6 @@ async fn apply_facts(ds: &Arc<Datastore>, rpc: &Arc<RpcState>, facts: &[AuthRevo
 			"applied auth revocation"
 		);
 	}
-	let _ = ds;
 }
 
 /// Push facts to every live peer. One attempt per peer: the heartbeat
@@ -592,6 +615,50 @@ mod tests {
 		}
 		assert!(!new.cancel.is_cancelled(), "a post-revocation session is spared");
 		assert!(!elsewhere.cancel.is_cancelled(), "another database is untouched");
+	}
+
+	#[tokio::test]
+	async fn replayed_revocation_spares_a_session_authenticated_after_a_later_one() {
+		let ds = Datastore::new("memory").await.unwrap();
+		let owner = Session::owner().with_ns("test").with_db("test");
+		for result in
+			ds.execute("DEFINE NAMESPACE test; DEFINE DATABASE test;", &owner, None).await.unwrap()
+		{
+			result.result.expect("setup succeeded");
+		}
+		let revoke = || async {
+			for result in ds
+				.execute("BEGIN; RETURN auth::revoke_record('user:one'); COMMIT;", &owner, None)
+				.await
+				.unwrap()
+			{
+				result.result.expect("revocation succeeded");
+			}
+		};
+		revoke().await;
+		revoke().await;
+		let facts = ds.auth_revocation_outbox_scan(None).await.unwrap();
+		assert_eq!(facts.len(), 2);
+
+		let state = Arc::new(RpcState::new(Arc::clone(&ds)));
+		let (fresh, _fresh_rx) =
+			connection(&ds, &state, revoked_session("test", Some(facts[1].generation))).await;
+		let (between, _between_rx) =
+			connection(&ds, &state, revoked_session("test", Some(facts[0].generation))).await;
+		let (old, _old_rx) = connection(&ds, &state, revoked_session("test", None)).await;
+
+		// What the heartbeat rescan does: every recent fact, oldest first.
+		apply_facts(&ds, &state, &facts).await;
+		assert!(!fresh.cancel.is_cancelled(), "a session newer than both revocations is spared");
+		assert!(between.cancel.is_cancelled(), "a session older than the second one is closed");
+		assert!(old.cancel.is_cancelled(), "a session older than both is closed");
+
+		// A third revocation still reaches the session the replay spared.
+		revoke().await;
+		let facts = ds.auth_revocation_outbox_scan(Some(facts[1].id)).await.unwrap();
+		assert_eq!(facts.len(), 1);
+		apply_facts(&ds, &state, &facts).await;
+		assert!(fresh.cancel.is_cancelled(), "a later revocation closes it");
 	}
 
 	#[tokio::test]

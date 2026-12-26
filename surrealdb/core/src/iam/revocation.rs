@@ -244,6 +244,46 @@ pub fn session_matches_revocation(
 	stamped != Some(fact.generation)
 }
 
+/// Whether `session` authenticated after the latest revocation of `principal`:
+/// it carries the generation the store holds now.
+///
+/// [`session_matches_revocation`] compares with one fact. When a principal is
+/// revoked twice, a replay of the first fact mismatches a session stamped by
+/// the second, although that session postdates both. Only the store tells such
+/// a session apart from one the replayed fact must close, so a match is
+/// confirmed here before the connection is ended. A session without a stamp,
+/// or a principal the store holds no state for, is never current.
+pub async fn session_postdates_revocations(
+	kvs: &Datastore,
+	session: &Session,
+	principal: &str,
+) -> Result<bool> {
+	use crate::catalog::providers::{DatabaseProvider, NamespaceProvider};
+	let (Some(ns), Some(db)) = (session.ns.as_deref(), session.db.as_deref()) else {
+		return Ok(false);
+	};
+	let Some(stamped) =
+		session.auth_revocations.iter().find(|(p, _)| p == principal).map(|(_, g)| *g)
+	else {
+		return Ok(false);
+	};
+	let txn = kvs.transaction(Read).await?;
+	let outcome = async {
+		let Some(ns_def) = txn.get_ns_by_name(ns, None).await? else {
+			return Ok(false);
+		};
+		let Some(db_def) = txn.get_db_by_name(ns, db, None).await? else {
+			return Ok(false);
+		};
+		let state =
+			txn.auth_revocation_state(ns_def.namespace_id, db_def.database_id, principal).await?;
+		Ok(state.is_some_and(|state| state.generation == stamped))
+	}
+	.await;
+	let _ = txn.cancel().await;
+	outcome
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -427,6 +467,18 @@ mod tests {
 		assert_ne!(first.generation, second.generation);
 		assert!(session_matches_revocation(&session, &second));
 		assert_eq!(verify_session_stamp(&ds, &session).await.unwrap(), false);
+		assert_eq!(session_postdates_revocations(&ds, &session, &principal).await.unwrap(), false);
+		// A session authenticated after both mismatches the first fact, but
+		// the store still vouches for it.
+		let mut renewed = record_session();
+		stamp_session(&ds, &mut renewed, IssueTime::NotApplicable).await.unwrap();
+		assert!(session_matches_revocation(&renewed, &first));
+		assert_eq!(session_postdates_revocations(&ds, &renewed, &principal).await.unwrap(), true);
+		// Nothing vouches for a session that carries no stamp.
+		assert_eq!(
+			session_postdates_revocations(&ds, &record_session(), &principal).await.unwrap(),
+			false
+		);
 	}
 
 	#[tokio::test]
