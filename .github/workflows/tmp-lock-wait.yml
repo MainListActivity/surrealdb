@@ -1,7 +1,7 @@
 name: Candidate receipt comparison
 on:
   push:
-    branches: [codex/verify-stop-receipts]
+    branches: [codex/check-stop-jit]
 permissions:
   contents: read
   actions: read
@@ -35,7 +35,6 @@ jobs:
         with: { persist-credentials: false, repository: MainListActivity/surreal_ck, ref: fc283f0fa2cf83076dec07f302d07d249f096d2b, path: app }
       - env:
           SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216"
-          BUN_JSC_useJIT: "0"
           SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: "167772160"
           SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216"
           SURREAL_TIKV_ASYNC_COMMIT: 'false'
@@ -58,5 +57,17 @@ jobs:
             sleep 30
           done) &
           timeout 4200 bun --preload ./server/test/setup-env.ts app-retry.ts "${{ matrix.bin }}-${{ matrix.tiny }}" 400 || { tail -20 /tmp/db.log; exit 1; }
+          python3 - <<'PY'
+          import json,urllib.request
+          lines=[json.loads(l) for l in open('/tmp/results.jsonl')]
+          assert len(lines)==5200 and len(set(v['op'] for v in lines))==5200
+          for shape in set(v['shape'] for v in lines):
+              expected={v['op'] for v in lines if v['shape']==shape and v['ok']}
+              sql="SELECT VALUE n FROM ONLY type::record('tally', "+json.dumps(shape,ensure_ascii=False)+"); SELECT VALUE op FROM receipt WHERE shape = "+json.dumps(shape,ensure_ascii=False)+";"
+              req=urllib.request.Request("http://127.0.0.1:8000/sql",data=sql.encode(),headers={"Authorization":"Basic cm9vdDpyb290","surreal-ns":"app","surreal-db":"app","Accept":"application/json"})
+              a,b=json.load(urllib.request.urlopen(req))
+              print(shape,len(expected),a["result"],len(b["result"]),len(expected-set(b["result"])),len(set(b["result"])-expected))
+              assert expected==set(b["result"]) and a["result"]==len(expected)==len(b["result"])
+          PY
       - if: always()
         run: bash scripts/native-quota/disposable_tikv_ci.sh stop

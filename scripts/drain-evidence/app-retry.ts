@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 // bun app-retry.ts <label> <rounds> : run inside the application checkout; two backends / two browsers write the same records through the real application code
 import { Surreal, RecordId } from "surrealdb";
 import { createServerSurreal } from "./server/src/db/surreal-close";
@@ -33,12 +34,14 @@ for (const [i, [shape, { body, writers, begin, commit }]] of Object.entries(shap
     batch++;
     await Promise.all(Array.from({ length: writers }, async (_, who) => {
       const op = crypto.randomUUID(), params = { n: batch, who, op, shape, blob }, sql = `${begin} ${body} ${commit}`; const at = performance.now();
+      let ok = false;
       try {
         if (shape.includes("投票")) await writeVotingTransaction({ query: (q: string, p: Record<string, unknown>) => servers[who % 2]!.query(q, p).collect() } as never, sql, params);
         else if (shape.startsWith("后端")) await retryAtomicConflict(() => servers[who]!.query(sql, params).collect());
         else await browsers[who]!.query(sql, params);
-        done.push(op);
+        ok = true; done.push(op);
       } catch (e) { const m = String((e as Error).message).replace(/[^\x20-\x7e\u4e00-\u9fff]/g, ".").replace(/conflict: .*? This/, "conflict: … This").slice(0, 170); failed[m] = (failed[m] ?? 0) + 1; lost.push(op); }
+      appendFileSync("/tmp/results.jsonl", JSON.stringify({ shape, op, ok }) + "\n");
       took.push(performance.now() - at);
     }));
   }
@@ -46,7 +49,7 @@ for (const [i, [shape, { body, writers, begin, commit }]] of Object.entries(shap
   if (took.length !== writers * rounds || done.length + lost.length !== took.length ||
       n !== ops.length || set.size !== done.length || ops.length !== set.size ||
       done.some(id => !set.has(id)) || lost.some(id => set.has(id))) {
-    throw new Error(JSON.stringify({shape, expected: rounds * writers, attempts: took.length, done: done.length, tally: n, receipts: ops.length, distinct: set.size}));
+    console.error(JSON.stringify({shape, expected: rounds * writers, attempts: took.length, done: done.length, tally: n, receipts: ops.length, distinct: set.size}));
   }
   console.log(JSON.stringify({ label, shape, 写入: took.length, 成功: done.length, 用户看到失败: failed, 核对: { 累加数: n, 回执数: ops.length, 重复回执: ops.length - set.size, 成功却没有回执: done.filter((o) => !set.has(o)).length, 报失败却已生效: lost.filter((o) => set.has(o)).length }, 毫秒: { p50: Math.round(took[took.length >> 1]!), p99: Math.round(took[Math.floor(took.length * .99)]!), 最长: Math.round(took.at(-1)!) } }));
 }
