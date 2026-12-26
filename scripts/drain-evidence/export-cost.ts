@@ -1,0 +1,6 @@
+// 用真实的导出代码打包 60,000 行内存数据
+import { exportBusiness } from "./src/workspaces/business-export";
+const TOTAL = 60_000; const pageOf = (cursor: unknown) => { const at = cursor ? Number(String(cursor).split("r")[1]) + 1 : 0; return Array.from({ length: Math.max(0, Math.min(100, TOTAL - at)) }, (_, i) => ({ id: `ent_cost:r${String(at + i).padStart(7, "0")}`, name: `债权人${at + i}`, amount: (at + i) * 1.37, note: "说明文字，含逗号\"引号\"与换行\n".repeat(6), at: new Date(1.7e12 + at + i), tags: ["a", "b"], extra: { kind: "普通债权", ok: true } })); };
+const src = { db: "ws_cost", check: async () => {}, download: async () => { throw new Error("none"); }, query: async (sql: string, v: Record<string, unknown> = {}) => { if (sql.startsWith("RETURN")) return [["ws_cost", "admin"]]; if (v.tableName === "sheet") return [v.cursor ? [] : [{ id: "sheet:1", table_name: "ent_cost", label: "债权" }]]; if (v.tableName === "ent_cost") return [pageOf(v.cursor)]; return [[]]; } };
+let bytes = 0; const t = performance.now(); for await (const c of exportBusiness(src as never)) bytes += c.length; const u = process.resourceUsage();
+console.log(JSON.stringify({ case: "导出6万行", MB: +(bytes / 1e6).toFixed(1), 秒: +((performance.now() - t) / 1000).toFixed(2), CPU秒: +((u.userCPUTime + u.systemCPUTime) / 1e6).toFixed(2) }));
