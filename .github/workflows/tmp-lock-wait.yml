@@ -1,7 +1,7 @@
-name: Application workload comparison
+name: Candidate receipt comparison
 on:
   push:
-    branches: [codex/compare-release-workload]
+    branches: [codex/verify-stop-receipts]
 permissions:
   contents: read
   actions: read
@@ -14,7 +14,7 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - {bin: 'v6', tiny: 'yes'}
+          - {bin: 'v7', tiny: 'no'}
           - {bin: 'v7', tiny: 'yes'}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -35,7 +35,8 @@ jobs:
         with: { persist-credentials: false, repository: MainListActivity/surreal_ck, ref: fc283f0fa2cf83076dec07f302d07d249f096d2b, path: app }
       - env:
           SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216"
-          SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: "16777216"
+          BUN_JSC_useJIT: "0"
+          SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: "167772160"
           SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216"
           SURREAL_TIKV_ASYNC_COMMIT: 'false'
           SURREAL_QUOTA_WRITE_FENCE_DRAIN: "true"
