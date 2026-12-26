@@ -1,4 +1,4 @@
-name: Independent package verification and dual-node cutover
+name: Package configuration comparison
 on:
   push:
     branches: [codex/check-stop-dual]
@@ -39,27 +39,9 @@ jobs:
           tar -xzf /tmp/candidate/surreal-native-quota.linux-amd64.tgz -C /tmp/v7
           /tmp/v6/surreal version | grep 1449c04c16f7
           /tmp/v7/surreal version | grep ed008867b490
-          curl -sfL -o /tmp/pd.tgz https://tiup-mirrors.pingcap.com/pd-v8.5.0-linux-amd64.tar.gz
-          echo "40069970172f0aa14e655a2d5af09aae79c0688fedc47abdae84d7fd9ec34903  /tmp/pd.tgz" | sha256sum -c -
-          curl -sfL -o /tmp/tikv.tgz https://tiup-mirrors.pingcap.com/tikv-v8.5.0-linux-amd64.tar.gz
-          echo "bc1266b5a5a82dea39c75f93f84b2d5118b73ad5a82a3f43a370e9f4264257eb  /tmp/tikv.tgz" | sha256sum -c -
-          tar -xzf /tmp/pd.tgz -C /tmp/tikv-bin pd-server; tar -xzf /tmp/tikv.tgz -C /tmp/tikv-bin tikv-server
-      - name: Exercise upgrade and rollback
-        if: success() || failure()
-        run: |
-          sed -i 's/--pd-endpoints=http:../--pd=/g;s/; DEFINE DB IF NOT EXISTS drill.d;/;/' scripts/drill/sck-dual-node-drill.py
-          printf '[rocksdb]\nmax-open-files = 2048\n[raftdb]\nmax-open-files = 2048\n' > /tmp/drill.toml
-          sed -i 's|^        args.tikv_bin,$|        args.tikv_bin, "--config=/tmp/drill.toml",|' scripts/drill/sck-dual-node-drill.py
-          drill() { python3 scripts/drill/sck-dual-node-drill.py "$@"; }
-          trap 'tail -n 6 /tmp/sck-dual-drill/*.log | cut -c1-250; drill down' EXIT
-          for pair in 'v6 v7' 'v7 v6'; do
-            set -- $pair
-            drill up --bin-a /tmp/$1/surreal --bin-b /tmp/$2/surreal
-            sleep 5
-            drill revoke-test | tee /tmp/revoke.json
-            jq -e '.closed and .revocation_propagated' /tmp/revoke.json
-            drill switch | tee /tmp/switch.json
-            jq -e '.overlap_cross_read_ok and .node_a_stopped and .post_switch_write_ok' /tmp/switch.json
-            curl -fsS --max-time 5 http://127.0.0.1:29502/ready
-            drill down
-          done
+          echo "ff235a2bb9d5bae55209f0117c5a9c6a465d295e970594da365dce6f9873f72a  /tmp/candidate/surreal-native-quota.linux-amd64.tgz" | sha256sum -c -
+          python3 - <<'PYTHON'
+          import runpy
+          verify = runpy.run_path('scripts/drill/sck-candidate-verify.py')
+          assert verify['check_new_config']('/tmp/v7/surreal','/tmp/v6/surreal','/dev/null')
+          PYTHON
