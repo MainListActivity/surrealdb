@@ -112,6 +112,10 @@ const DEFAULT_SPECIALISED_BODY_VALUES: usize = 32;
 /// Limits and batch sizes governing query execution.
 #[derive(Clone, Debug)]
 pub(crate) struct ExecConfig {
+	/// Payload bytes retained per request and across large requests (zero disables each).
+	pub answer_max_bytes: usize,
+	pub answers_max_bytes: usize,
+	pub answer_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 	/// Specifies how deep recursive computation will go before erroring (default:
 	/// 120)
 	pub max_computation_depth: u32,
@@ -377,6 +381,9 @@ impl Default for ExecConfig {
 			specialised_body_cache_size: DEFAULT_SPECIALISED_BODY_CACHE_SIZE,
 			specialised_body_max_arg_bytes: DEFAULT_SPECIALISED_BODY_MAX_ARG_BYTES,
 			specialised_body_values: DEFAULT_SPECIALISED_BODY_VALUES,
+			answer_max_bytes: 0,
+			answers_max_bytes: 0,
+			answer_bytes: Default::default(),
 			memory_limit: 0,
 			query_memory_minimum: DEFAULT_QUERY_MEMORY_MINIMUM,
 			spill_part_size: DEFAULT_SPILL_PART_SIZE,
@@ -428,6 +435,12 @@ impl cnf::Config for ExecConfig {
 			.parse_key("specialised_body_cache_size", &mut self.specialised_body_cache_size)
 			.parse_key("specialised_body_max_arg_bytes", &mut self.specialised_body_max_arg_bytes)
 			.parse_key("specialised_body_values", &mut self.specialised_body_values)
+			.parse_key_with("answer_max_bytes", &mut self.answer_max_bytes, |x| {
+				x.parse_bytes::<usize>().ok()
+			})
+			.parse_key_with("answers_max_bytes", &mut self.answers_max_bytes, |x| {
+				x.parse_bytes::<usize>().ok()
+			})
 			.parse_key_with("memory_limit", &mut self.memory_limit, |x| {
 				x.parse_bytes::<usize>().ok()
 			})

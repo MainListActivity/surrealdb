@@ -4,6 +4,7 @@
 //! we use channels as a transport layer and executors to process the
 //! operations. This module also gives a `context` to the transaction.
 
+mod answer;
 mod broker;
 mod capture;
 pub mod executor;

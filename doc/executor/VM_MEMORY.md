@@ -259,3 +259,19 @@ agree with its equality. So the rows whose order agrees with their equality
 row is kept aside in arrival order and tested with `Value::equal`, as is every
 probe that does not agree. Numbers agree: `1`, `1.0` and `1dec` are one value,
 and `0.1f` and `0.1dec` are two.
+
+## Collected answers
+
+For a transport that collects the whole response, set
+`SURREAL_ANSWER_MAX_BYTES` to bound a request across statements, and
+`SURREAL_ANSWERS_MAX_BYTES` to bound the sum of large responses during
+execution in a datastore. Both parse byte sizes such as `128MiB`. Each
+defaults to zero (disabled). The first 1 MiB per request, or 1/64 of the
+shared limit if smaller, is exempt from the shared limit only.
+
+The executor counts encoded row bytes or estimates the weight of values
+as it gathers batches. An over-budget batch fails the statement before
+commit. A failed standalone attempt returns its reservation before a retry.
+A real stream or a streaming export does not retain all batches. Allow
+separate headroom for scan buffers, concatenation, transport queues,
+and the small requests exempted above. These limits do not cap RSS.

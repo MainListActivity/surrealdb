@@ -814,6 +814,13 @@ pub(crate) async fn collect_encoded(
 ) -> Result<(Vec<QueryResult>, Vec<EncodedQueryResult>), TypesError> {
 	let cancel = crate::ctx::CancelHandle::new();
 	let (items, received) = async_channel::bounded(surrealdb_rpc::QUERY_STREAM_BUFFER);
+	// The collector retains every frame until the whole answer is assembled.
+	let config = kvs.config();
+	let request = if config.exec.answer_max_bytes != 0 || config.exec.answers_max_bytes != 0 {
+		request.with_collected_answer()
+	} else {
+		request
+	};
 	let job = kvs.run_streaming(
 		request.with_optional_cancel(Some(cancel.clone())).with_row_format(Some(format)),
 		items,
@@ -932,6 +939,43 @@ pub(crate) mod tests {
 	fn a_dynamic_slice_with_a_trailing_item_is_refused() {
 		assert!(decode_dynamic(&[0x01]).is_ok());
 		assert!(decode_dynamic(&[0x01, 0x02]).is_err());
+	}
+
+	#[tokio::test]
+	async fn collected_rows_over_budget_fail_without_a_partial_answer() {
+		let config = surrealdb_cnf::ConfigMap::empty().with_key_value("answer_max_bytes", "4KiB");
+		let ds = Datastore::builder().with_config(config).build_with_path("memory").await.unwrap();
+		let tx = ds.transaction(TransactionType::Write).await.unwrap();
+		tx.ensure_ns_db(None, "test", "test").await.unwrap();
+		tx.commit().await.unwrap();
+		let session = Session::owner().with_ns("test").with_db("test");
+		let setup =
+			"INSERT INTO t (array::range(0, 2000).map(|$i| { id: $i, n: $i })) RETURN NONE;";
+		ds.execute(setup, &session, None).await.unwrap().remove(0).result.unwrap();
+		for format in [RowFormat::Json, RowFormat::Cbor, RowFormat::Cbor2] {
+			let results = super::execute_encoded(
+				&ds,
+				"SELECT * FROM t; SELECT * FROM t LIMIT 1;",
+				&session,
+				None,
+				format,
+				None,
+			)
+			.await
+			.unwrap();
+			let results = super::into_query_results(results);
+			assert_eq!(results.len(), 2);
+			assert!(
+				results[0]
+					.result
+					.as_ref()
+					.unwrap_err()
+					.to_string()
+					.to_lowercase()
+					.contains("memory")
+			);
+			assert!(results[1].result.is_ok());
+		}
 	}
 
 	pub(crate) async fn datastore() -> Arc<Datastore> {

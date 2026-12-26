@@ -987,6 +987,8 @@ fn estimate_bytes(value: &Value) -> usize {
 
 /// Executes the statements of a query, one at a time, on the bytecode VM.
 pub struct Executor {
+	answer: super::answer::Answer,
+	collected_answer: bool,
 	results: Vec<QueryResult>,
 	opt: Options,
 	ctx: FrozenContext,
@@ -1699,6 +1701,8 @@ impl Executor {
 			broker_owned_by_executor: false,
 			stream: None,
 			result_shape: OutputShape::Scalar,
+			answer: super::answer::Answer::new(&kvs.config().exec),
+			collected_answer: true,
 			request: None,
 			in_block: false,
 			begin_result_slot: None,
@@ -1734,6 +1738,7 @@ impl Executor {
 		trace: surrealdb_rpc::TraceKinds,
 	) -> Self {
 		let mut this = Self::new(kvs, ctx, opt);
+		this.collected_answer = false;
 		this.stream = Some(StreamSink {
 			items,
 			staged: Vec::new(),
@@ -1755,6 +1760,7 @@ impl Executor {
 	/// of it reaches a client: nothing it receives has been delivered, so a
 	/// write that loses a retryable conflict is always run again.
 	fn collect_whole_answer(&mut self) {
+		self.collected_answer = true;
 		if let Some(sink) = self.stream.as_mut() {
 			sink.collect_whole();
 		}
@@ -2581,6 +2587,7 @@ impl Executor {
 		// Collect all results
 		let mut results = Vec::new();
 		let mut streamed: u64 = 0;
+		let bounded = self.collected_answer && self.answer.enabled();
 		while let Some(batch_result) = stream.next().await {
 			match batch_result {
 				Ok(batch) => {
@@ -2588,7 +2595,7 @@ impl Executor {
 						let sink = self.stream.as_ref().expect("streaming implies a sink");
 						let row_format = sink.row_format;
 						// Measured only while the sink holds rows back, against its bound.
-						let measuring = sink.measuring();
+						let measuring = bounded || sink.measuring();
 						let mut batch = batch;
 						let (item, bytes) = match row_format {
 							// Rows the operators encoded, then any they handed on
@@ -2645,6 +2652,9 @@ impl Executor {
 								)
 							}
 						};
+						if bounded {
+							self.answer.charge(bytes)?;
+						}
 						// A row leaves only once the creates held before it are checked, so
 						// no row follows a create that fails.
 						txn.flush_held().await.map_err(|e| ControlFlow::Err(e.into()))?;
@@ -2662,6 +2672,9 @@ impl Executor {
 							return Err(ControlFlow::Err(EngineError::QueryCancelled.into()));
 						}
 					} else {
+						if bounded {
+							self.answer.charge(batch.values().iter().map(estimate_bytes).sum())?;
+						}
 						results.extend(batch.into_values());
 					}
 				}
@@ -3655,6 +3668,7 @@ impl Executor {
 				(TopLevelStatement::Plan(_), _) => None,
 			};
 			let staging = source.is_some();
+			let before = self.answer.held();
 			if staging && let Some(sink) = self.stream.as_mut() {
 				sink.begin_staging();
 			}
@@ -3678,6 +3692,7 @@ impl Executor {
 				}
 				Err(e) => e,
 			};
+			self.answer.restore(before);
 			// A failed attempt's held rows never reach the consumer: its
 			// statement finishes with an error, which retracts any rows it
 			// produced, and a further attempt produces its own. An attempt
