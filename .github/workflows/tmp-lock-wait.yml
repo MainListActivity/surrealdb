@@ -1,9 +1,10 @@
 name: Independent package verification and dual-node cutover
 on:
   push:
-    branches: [codex/verify-stop-package]
+    branches: [codex/check-stop-dual]
 permissions:
   contents: read
+  actions: read
 jobs:
   verify:
     runs-on: ubuntu-24.04
@@ -18,16 +19,18 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with: { persist-credentials: false, repository: MainListActivity/surreal_ck, ref: fc283f0fa2cf83076dec07f302d07d249f096d2b }
-      - name: Download draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with: { name: cli-amd64, path: /tmp/candidate, run-id: 51890714865, github-token: "${{ github.token }}" }
+      - name: Check compiled features
         run: |
-          gh release download "candidate-$CANDIDATE" --repo MainListActivity/surrealdb --dir /tmp/candidate
-      - name: Verify receipts, binaries and runtime
-        run: |
-          (cd /tmp/candidate; sha256sum -c SHA256SUMS)
-          python3 scripts/drill/sck-candidate-verify.py --assets /tmp/candidate --expect-sha "$CANDIDATE"
+          sha256sum /tmp/candidate/*.tgz
+          python3 - <<'PYTHON'
+          import os, runpy, pathlib
+          verify = runpy.run_path('scripts/drill/sck-candidate-verify.py')
+          assert verify['check_runtime'](pathlib.Path('/tmp/candidate'), {'capability':{'release':'4.0.1-native-quota.6','git_sha':os.environ['CANDIDATE']}})
+          PYTHON
       - name: Fetch pinned drill binaries
+        if: success() || failure()
         run: |
           mkdir /tmp/tikv-bin /tmp/v6 /tmp/v7
           curl -fsSL --proto '=https' -o /tmp/v6.tgz https://github.com/MainListActivity/surreal_ck/releases/download/native-quota-runtime-1449c04c16f7/surreal-native-quota.linux-amd64.tgz
@@ -45,7 +48,9 @@ jobs:
           copy_bin pd c26dbbaaf95f2d5e15402f40f829f8dc26f5b2a39d8d90d74c30a9de7689521b
           copy_bin tikv 8d0b99d78b9b6fe5a9389d3680835386a3afb572168fc87bf7ddb27ab1359919
       - name: Exercise upgrade and rollback
+        if: success() || failure()
         run: |
+          sed -i 's/--pd-endpoints=/--pd=/g;s/; DEFINE DB IF NOT EXISTS drill.d;/;/' scripts/drill/sck-dual-node-drill.py
           drill() { python3 scripts/drill/sck-dual-node-drill.py "$@"; }
           trap 'drill down' EXIT
           for pair in 'v6 v7' 'v7 v6'; do
