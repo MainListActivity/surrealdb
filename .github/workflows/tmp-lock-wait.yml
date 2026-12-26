@@ -1,32 +1,27 @@
-name: Temporary lock wait check
+name: Temporary shard check
 on:
   push:
-    branches: [test/final2-20261225]
+    branches: [test/slow-20261225]
 permissions:
   contents: read
   actions: read
 jobs:
-  one:
+  slow:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        bin: [v7]
-        set: ['400 1s kill 30 450 1']
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, ref: 56fab897c4045937beed84ac1bda17ac1d495e55 }
+      - run: sudo rm -rf /usr/share/swift /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with: { name: cli-amd64, path: "${{ runner.temp }}/v7art", run-id: 51840981556, github-token: "${{ github.token }}" }
+        with: { name: workspace-tests-archive, path: target, run-id: 51840981556, github-token: "${{ github.token }}" }
       - run: |
-          set -- ${{ matrix.set }}; cd "$RUNNER_TEMP"; mkdir v6 v7
-          curl -fsSL --proto '=https' -o v6.tgz https://github.com/MainListActivity/surreal_ck/releases/download/native-quota-runtime-1449c04c16f7/surreal-native-quota.linux-amd64.tgz
-          echo "acd633c522640d4868e35e1aca82529b6fcd4100e19fe989dc109467fcf46fc4  v6.tgz" | sha256sum -c -
-          tar -xzf v6.tgz -C v6; tar -xzf v7art/surreal-native-quota.linux-amd64.tgz -C v7; v7/surreal version | grep -F 56fab897c404
-          D="$GITHUB_WORKSPACE/scripts/drain-evidence"; mkdir "$D/tikvarm"
-          for x in pd tikv; do c=$(docker create "pingcap/$x:v8.5.6"); docker cp "$c:/$x-server" "$D/tikvarm/"; docker rm "$c" >/dev/null; done
-          sudo bash "$D/one/up.sh" "$D" "$6" "$2" "$RUNNER_TEMP/${{ matrix.bin }}/surreal" | tail -1
-          echo "bin=${{ matrix.bin }} set=${{ matrix.set }}"
-          LIGHT=.1 DOWN=1,4,10 python3 -B "$D/one/one.py" "$3" "$4" "$5"
+          mkdir /tmp/x; zstd -dc --long=31 target/workspace-tests.tar.zst | tar -x -C /tmp/x --wildcards '*surrealdb_core-*' || true; rm target/workspace-tests.tar.zst
+          t=kvs::index::tests::a_blocking_rebuild_timed_out_mid_batch_hands_its_build_to_passes
+          B=""; for f in $(find /tmp/x -type f -perm -u+x -name 'surrealdb_core-*'); do "$f" --list 2>/dev/null | grep -q "$t" && B=$f; done; echo "binary $B"; [ -n "$B" ]
+          cd surrealdb/core; nproc; lscpu | grep "Model name"
+          one() { s=$(date +%s.%N); if "$B" --exact "$t" >/tmp/o 2>&1; then r=PASS; else r=FAIL; fi; echo "load=$1 $r $(echo "$(date +%s.%N) - $s" | bc) $(grep -aE '^Error:|panicked|assert' /tmp/o | head -2 | tr '\n' ' ')"; }
+          for n in 0 2 4 8 0; do
+            P=""; for j in $(seq 1 $(( n * $(nproc) ))); do (while :; do :; done) & P="$P $!"; done
+            for i in $(seq 1 8); do one $n; done; [ -z "$P" ] || kill $P; wait 2>/dev/null || true
+          done
