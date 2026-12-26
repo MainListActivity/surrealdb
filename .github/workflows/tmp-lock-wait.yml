@@ -65,7 +65,7 @@ jobs:
           pnpm --filter @surreal-ck/marketing test
           pnpm --filter deployer test
       - name: Verify previous checkout backend against installed migration 102
-        if: !cancelled() && matrix.part == 'fork'
+        if: "${{ !cancelled() && matrix.part == 'fork' }}"
         run: |
           set -euo pipefail
           # The parent that supplied checkout before the cutover. Use its actual routes and schema loader.
@@ -79,19 +79,19 @@ jobs:
             pnpm --filter @surreal-ck/server exec bun test \
               ./src/billing/paddle-legacy-checkout-rollback.integration.test.ts --preload ./test/setup-env.ts
       - name: Check new migrations against seeded existing data on company fork
-        if: !cancelled() && matrix.part == 'fork'
+        if: "${{ !cancelled() && matrix.part == 'fork' }}"
         run: |
           git fetch -q origin "main" 2>/dev/null || true
           node scripts/ci/check-migration-existing-data.mjs "origin/main"
       - name: 债权整链离线回归（CLAIMSE2E）
-        if: !cancelled() && matrix.part == 'fork'
+        if: "${{ !cancelled() && matrix.part == 'fork' }}"
         id: claimse2e
         run: |
           env -i PATH="$PATH" HOME="$HOME" SURREAL_BINARY="$SURREAL_BINARY" \
             RUN_LOCAL_SURREALDB_CLAIMS_CHAIN_TESTS=1 CLAIMSE2E_RESULT="$RUNNER_TEMP/CLAIMSE2E.json" \
             pnpm --filter @surreal-ck/web exec bun --no-env-file test ./src/lib/claims-chain-offline.integration.test.ts
       - name: Test bankruptcy lifecycle, distribution, Paddle Billing and legal operations against the company fork
-        if: !cancelled() && matrix.part == 'fork'
+        if: "${{ !cancelled() && matrix.part == 'fork' }}"
         env:
           RUN_LOCAL_SURREALDB_TESTS: "1"
           LOCAL_SURREAL_URL: ws://127.0.0.1:18000/rpc
@@ -193,7 +193,7 @@ jobs:
             pnpm --filter @surreal-ck/server exec bun test ./src/quota/worker-liveness.integration.test.ts \
             --preload ./test/setup-env.ts --timeout 240000
       - name: Cache pinned PD/TiKV binaries
-        if: !cancelled() && matrix.part == 'fork'
+        if: "${{ !cancelled() && matrix.part == 'fork' }}"
         id: tikv-bin-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -202,7 +202,7 @@ jobs:
             /tmp/tikv-server
           key: pd-tikv-v8.5.0-linux-amd64-v1
       - name: TiKV+drain 开通与 WSS 到期回归（排水配置与生产一致）
-        if: !cancelled() && matrix.part == 'fork'
+        if: "${{ !cancelled() && matrix.part == 'fork' }}"
         # 只给生产口径的 TiKV/RocksDB 夹具用 v5；SURREAL_BINARY 仍留给前半段的旧 memory 兼容。
         run: |
           set -euo pipefail
@@ -253,7 +253,7 @@ jobs:
             bun test ./src/db/system-schema-lease.integration.test.ts \
               --preload ./test/setup-env.ts --timeout 900000
       - name: 付款队列 TiKV（独立冷建库一次，六个业务用例复用）
-        if: !cancelled() && matrix.part == 'fork'
+        if: "${{ !cancelled() && matrix.part == 'fork' }}"
         working-directory: server
         env:
           PD_BINARY: /tmp/pd-server
