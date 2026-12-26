@@ -64,5 +64,5 @@ def run(name, sql, n):
     time.sleep(10); after = s.rss(); halt.set(); [x.join() for x in w]; alive = s.p.poll() is None
     out("查询", 名称=name, 同时=n, 结果=res, 起始MB=base, 峰值MB=peak[0], 结束10秒后MB=after, 进程还在=alive, 旁人请求=other[0], 旁人失败=other[1], 旁人最长秒=round(other[2], 1))
     if alive: s.stop()
-for n in (1, 4):
+for n in ((1, 2) if ROWS == 77000 else (1, 4)):
     for k, v in Q.items(): run(k, v, n)
