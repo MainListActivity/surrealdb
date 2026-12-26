@@ -111,11 +111,22 @@ class Server:
 
     def stop(self):
         self.process.send_signal(signal.SIGTERM)
-        try:
-            return self.process.wait(60)
-        except subprocess.TimeoutExpired:
-            self.process.kill(); self.process.wait()
-            return "killed-after-60s"
+        began = time.monotonic()
+        for mark in (5, 15, 30, 60, 120, 240):
+            try:
+                code = self.process.wait(max(0.1, mark - (time.monotonic() - began)))
+                took = time.monotonic() - began
+                return code if took < 5 else f"{code} after {took:.0f}s"
+            except subprocess.TimeoutExpired:
+                links = subprocess.run(["ss", "-tnH", "state", "all", f"( sport = :{self.port} )"], capture_output=True, text=True).stdout.split("\n")
+                kinds = {}
+                for x in links:
+                    if x: kinds[x.split()[0]] = kinds.get(x.split()[0], 0) + 1
+                cpu = open(f"/proc/{self.process.pid}/stat").read().split(") ")[1].split()[11:13]
+                tail = open(self.log.name, errors="replace").read().split("\n")[-9:]
+                out("still-stopping", server=self.case, seconds=mark, links=kinds, cpu=cpu, log=[x[:230] for x in tail])
+        self.process.kill(); self.process.wait()
+        return "killed-after-240s"
 
 
 def pause(on):
