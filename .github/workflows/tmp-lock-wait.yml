@@ -19,9 +19,9 @@ jobs:
           mkdir /tmp/x; zstd -dc --long=31 target/workspace-tests.tar.zst | tar -x -C /tmp/x --wildcards '*surrealdb_core-*' || true; rm target/workspace-tests.tar.zst
           t=kvs::index::tests::a_blocking_rebuild_timed_out_mid_batch_hands_its_build_to_passes
           B=""; for f in $(find /tmp/x -type f -perm -u+x -name 'surrealdb_core-*'); do "$f" --list 2>/dev/null | grep -q "$t" && B=$f; done; echo "binary $B"; [ -n "$B" ]
-          cd surrealdb/core; nproc; lscpu | grep "Model name"
-          one() { s=$(date +%s.%N); if "$B" --exact "$t" >/tmp/o 2>&1; then r=PASS; else r=FAIL; fi; echo "load=$1 $r $(echo "$(date +%s.%N) - $s" | bc) $(grep -aE '^Error:|panicked|assert' /tmp/o | head -2 | tr '\n' ' ')"; }
-          for n in 0 2 4 8 0; do
+          export RUST_MIN_STACK=8388608; cd surrealdb/core; nproc; lscpu | grep "Model name"
+          one() { s=$(date +%s.%N); if "$B" --exact "$t" >/tmp/o 2>&1; then r=PASS; else r=FAIL; fi; echo "load=$1 $r $(echo "$(date +%s.%N) - $s" | bc) $(grep -aE '^Error:|panicked|assert|overflow|signal' /tmp/o | head -2 | tr '\n' ' ')"; }
+          for n in 0 1 2 4 0; do
             P=""; for j in $(seq 1 $(( n * $(nproc) ))); do (while :; do :; done) & P="$P $!"; done
-            for i in $(seq 1 8); do one $n; done; [ -z "$P" ] || kill $P; wait 2>/dev/null || true
+            for i in $(seq 1 6); do one $n; done; [ -z "$P" ] || kill $P; wait 2>/dev/null || true
           done
