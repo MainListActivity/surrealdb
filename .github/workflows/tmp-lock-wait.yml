@@ -1,7 +1,7 @@
 name: Package load and export checks
 on:
   push:
-    branches: [codex/check-stop-load]
+    branches: [codex/check-load-envelope]
 permissions:
   contents: read
   actions: read
@@ -14,7 +14,9 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - {tiny: 'no', dec: '167772160', what: '5000 150000 -'}
+          - {bin: v6, tiny: 'no', dec: '16777216', what: '5000 150000 -', ram: 6144M}
+          - {bin: v6, tiny: 'no', dec: '167772160', what: '5000 150000 -', ram: 10240M}
+          - {bin: v7, tiny: 'no', dec: '167772160', what: '5000 150000 -', ram: 10240M}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
@@ -36,6 +38,9 @@ jobs:
           SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216"
           SURREAL_TIKV_ASYNC_COMMIT: 'false'
           SURREAL_QUOTA_WRITE_FENCE_DRAIN: "true"
-        run: python3 -B scripts/drain-evidence/agg.py "$RUNNER_TEMP/v7/surreal" ${{ matrix.what }}
+        run: |
+          sudo systemd-run --scope --property=MemoryMax=${{ matrix.ram }} --property=MemorySwapMax=0 --unit=load-check sudo -u "$USER" env SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE="${{ matrix.dec }}" SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE=16777216 SURREAL_TIKV_MUTATION_SIZE_LIMIT=16777216 SURREAL_TIKV_ASYNC_COMMIT=false SURREAL_QUOTA_WRITE_FENCE_DRAIN=true python3 -B scripts/drain-evidence/agg.py "$RUNNER_TEMP/${{ matrix.bin }}/surreal" ${{ matrix.what }}
+      - if: always()
+        run: sudo journalctl -k --grep='oom-kill|Killed process' --no-pager | tail -10
       - if: always()
         run: bash scripts/native-quota/disposable_tikv_ci.sh stop
