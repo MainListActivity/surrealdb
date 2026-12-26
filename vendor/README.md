@@ -63,3 +63,12 @@ directory, and re-lock (`cargo update -p surrealdb-tikv-client`).
 Compare upstream's `start_auto_heartbeat` loop first: if a send failure
 still ends the loop, the patch is still needed. For item 4, check that
 its `resolve_locks` calls `CheckSecondaryLocks`.
+
+### Optimistic prewrite ordering
+
+On a confirmed live lock held by an older transaction, an optimistic
+prewrite with async commit disabled returns the existing lock conflict
+instead of sleeping through its lock backoff. An older requester still
+uses bounded backoff. Reads, status probes, primary commits and secondary
+commits keep their original retry rules. No owner is rolled back by this
+ordering check. Test: `only_a_younger_prewrite_yields`.

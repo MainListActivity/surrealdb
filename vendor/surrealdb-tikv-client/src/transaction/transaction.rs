@@ -1351,11 +1351,15 @@ impl<PdC: PdClient> Committer<PdC> {
             .collect();
         // FIXME set max_commit_ts and min_commit_ts
 
+        let start = (matches!(self.options.kind, TransactionKind::Optimistic)
+            && !request.use_async_commit)
+            .then_some(request.start_version);
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
             .resolve_lock(
                 self.options.retry_options.lock_backoff.clone(),
                 self.keyspace,
             )
+            .prewrite_start(start)
             .retry_multi_region(self.options.retry_options.region_backoff.clone())
             .merge(CollectError)
             .extract_error()

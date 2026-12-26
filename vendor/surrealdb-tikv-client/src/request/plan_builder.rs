@@ -68,6 +68,16 @@ impl<PdC: PdClient, P: Plan> PlanBuilder<PdC, P, Targetted> {
     }
 }
 
+impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
+where
+    P::Result: HasLocks,
+{
+    pub(crate) fn prewrite_start(mut self, start: Option<u64>) -> Self {
+        self.plan.prewrite_start = start;
+        self
+    }
+}
+
 impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
     /// If there is a lock error, then resolve the lock and retry the request.
     pub fn resolve_lock(
@@ -81,6 +91,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         PlanBuilder {
             pd_client: self.pd_client.clone(),
             plan: ResolveLock {
+                prewrite_start: None,
                 inner: self.plan,
                 backoff,
                 pd_client: self.pd_client,

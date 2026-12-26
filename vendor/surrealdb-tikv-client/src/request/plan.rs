@@ -591,15 +591,29 @@ impl<P: Plan, Pr: Process<P::Result>> Plan for ProcessResponse<P, Pr> {
 pub struct DefaultProcessor;
 
 pub struct ResolveLock<P: Plan, PdC: PdClient> {
+    pub(crate) prewrite_start: Option<u64>,
     pub inner: P,
     pub pd_client: Arc<PdC>,
     pub backoff: Backoff,
     pub keyspace: Keyspace,
 }
 
+fn yield_prewrite(start: Option<u64>, locks: &[kvrpcpb::LockInfo]) -> bool {
+    start.is_some_and(|ts| locks.iter().any(|l| l.lock_version != 0 && l.lock_version < ts))
+}
+
+#[test]
+fn only_a_younger_prewrite_yields() {
+    let lock = |lock_version| kvrpcpb::LockInfo { lock_version, ..Default::default() };
+    assert!(yield_prewrite(Some(9), &[lock(12), lock(8)]));
+    assert!(!yield_prewrite(Some(9), &[lock(0), lock(9), lock(12)]));
+    assert!(!yield_prewrite(None, &[lock(8)]));
+}
+
 impl<P: Plan, PdC: PdClient> Clone for ResolveLock<P, PdC> {
     fn clone(&self) -> Self {
         ResolveLock {
+            prewrite_start: self.prewrite_start,
             inner: self.inner.clone(),
             pd_client: self.pd_client.clone(),
             backoff: self.backoff.clone(),
@@ -630,6 +644,10 @@ where
 
             let pd_client = self.pd_client.clone();
             let live_locks = resolve_locks(locks, pd_client.clone(), self.keyspace).await?;
+            // Wait-die on confirmed live locks only. Never decide the owner's outcome.
+            if yield_prewrite(self.prewrite_start, &live_locks) {
+                return Err(Error::ResolveLockError(live_locks));
+            }
             if live_locks.is_empty() {
                 result = self.inner.execute().await?;
             } else {
@@ -947,6 +965,7 @@ mod test {
     async fn test_err() {
         let plan = RetryableMultiRegion {
             inner: ResolveLock {
+                prewrite_start: None,
                 inner: ErrPlan,
                 backoff: Backoff::no_backoff(),
                 pd_client: Arc::new(MockPdClient::default()),
