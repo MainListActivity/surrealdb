@@ -60,13 +60,20 @@ def load(who, stop, why):
     def work(slot, shape):
         while not stop.is_set():
             i = str(uuid.uuid4()); t = body(shape, i, slot); state[i] = [shape, "open", who]
-            for _ in range(100):
+            first=None
+            for attempt in range(100):
+                began=time.monotonic()
                 try: got = q(who, t)
                 except Exception: why["连接中断"] += 1; time.sleep(.2); break
                 bad = [str(x["result"]) for x in got if x["status"] != "OK"]
-                if not bad: state[i][1] = "ok"; break
+                if not bad:
+                    if first is not None: out("recovered",lap=n,id=i,elapsed=time.monotonic()-first,retries=attempt)
+                    state[i][1]="ok"; break
                 m = next((x for x in bad if "not executed" not in x), bad[0])
-                if "Failed to resolve lock" in m: why["等锁失败"] += 1
+                if "Failed to resolve lock" in m:
+                    if who==SECOND and first is None: first=began
+                    if who==SECOND: out("waited",lap=n,id=i,elapsed=time.monotonic()-began,after=time.time()-at,shape=shape,retry="can be retried" in m)
+                    why["等锁失败"] += 1
                 if "can be retried" in m: why["可重试"] += 1; time.sleep(.03); continue
                 why[m[-80:]] += 1; state[i][1] = "open" if "unknown" in m else "refused"; break
     th = [threading.Thread(target=work, args=(s, "three" if s < 9 else "count" if s < 13 else "big"), daemon=True) for s in range(18)]
@@ -97,15 +104,21 @@ def check(who):
     return dict(已确认=sum(v[1] == "ok" for v in state.values()), 丢失=miss, 半截=part, 索引不符=idx, 计数差=ctr)
 fails = 0; held_total = 0
 for n in range(ROUNDS):
-    cold = n % 2 == 0  # 偶数轮：先者死后才启动后者；奇数轮：两者同时在线（蓝绿切换的样子）
+    cold = sys.argv[4]!="graceful" and n % 2 == 0  # 偶数轮：先者死后才启动后者；奇数轮：两者同时在线（蓝绿切换的样子）
     if n: start(FIRST)
     alive = SECOND in live and live[SECOND].p.poll() is None
     if cold and alive: live[SECOND].stop()
     if not cold and not alive: start(SECOND)
     halt, why = threading.Event(), collections.Counter(); th = load(FIRST, halt, why); time.sleep(random.uniform(4, 8))
-    live[FIRST].kill(); halt.set(); at = time.time(); held = LOCKS(); [x.join(70) for x in th]
+    if sys.argv[4]=="graceful":
+        halt.set(); [x.join(70) for x in th]
+        assert not any(x.is_alive() for x in th)
+        at=time.time(); held=LOCKS()
+    else:
+        live[FIRST].kill(); halt.set(); at = time.time(); held = LOCKS(); [x.join(70) for x in th]
     if cold: start(SECOND)
     halt2, why2 = threading.Event(), collections.Counter(); th2 = load(SECOND, halt2, why2); time.sleep(8); halt2.set(); [x.join(70) for x in th2]
+    if sys.argv[4]=="graceful": live[FIRST].stop()
     got = check(SECOND); time.sleep(2); left = LOCKS()
     held_total += held.get("锁", 0); ok = not (got["丢失"] or got["半截"] or got["索引不符"] or any(got["计数差"])); fails += not ok
     out("轮", n=n, 方式="后者停机状态启动" if cold else "两者同时在线", 强杀时留下的锁=held, 核对=got, 接手后的写入={k: v for k, v in why2.items()}, 接手并核对后剩余的锁=left, 通过=ok)
