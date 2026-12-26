@@ -160,10 +160,21 @@ def mute():
     n = random.randrange(3); proxy.muted[n] = time.time() + random.uniform(1.5, 5); time.sleep(5)
 
 
+planned_results = []
+
+
 def planned():
     """stop every database cleanly, restart every store, start the databases again"""
     with gate:
-        codes = [x.stop() for x in servers]
+        codes, elapsed = [], []
+        for server in servers:
+            began = time.monotonic()
+            codes.append(server.stop())
+            elapsed.append(time.monotonic() - began)
+        # Keep going after a slow exit to check data and locks after restart.
+        # The worker runs on a thread, so the main thread must enforce the gate.
+        clean = all(server.process.returncode == 0 and seconds < 30
+                    for server, seconds in zip(servers, elapsed))
         subprocess.run(["docker", "restart", "-t", "30", *b.STORES], check=True, stdout=subprocess.DEVNULL)
         end = time.time() + 120
         while time.time() < end and [x[1] for x in stores()] != ["Up"] * 3: time.sleep(1)
@@ -174,7 +185,8 @@ def planned():
                     servers[i] = b.Server(f"{LABEL}-{i}"); break
                 except (AssertionError, OSError) as e:
                     b.out("restart-failed", again=again, error=str(e)[:300]); time.sleep(3)
-        b.out("planned", exit_codes=codes)
+        b.out("planned", exit_codes=codes, seconds=elapsed, clean=clean)
+        planned_results.append(clean)
 
 
 def kill_store():
@@ -305,4 +317,9 @@ b.out("answers", peak_rss_mb=top[0], kinds=why, attempts={str(k): v for k, v in 
 for k, v in sorted(samples.items(), key=lambda x: -x[1][0])[:14]:
     b.out("sample", kind=k[:60], n=v[0], text=v[1])
 [s.stop() for s in servers]
+if FAULT == "planned":
+    b.out("planned-summary", expected=ROUNDS, completed=len(planned_results),
+          failed=planned_results.count(False))
+    if len(planned_results) != ROUNDS or not all(planned_results):
+        raise SystemExit(10)
 raise SystemExit(0 if ok_new and ok_old and left == 0 and not real else 9)
