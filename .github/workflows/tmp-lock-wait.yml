@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with: { persist-credentials: false, repository: MainListActivity/surreal_ck, ref: 98529ea3e0811e7e91f02264e2031c1e30498d9a }
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with: { name: cli-amd64, path: /tmp/candidate, run-id: ${{ matrix.run }}, github-token: "${{ github.token }}" }
+        with: { name: cli-amd64, path: /tmp/candidate, run-id: "${{ matrix.run }}", github-token: "${{ github.token }}" }
       - run: |
           set -euo pipefail
           echo "${{ matrix.digest }}  /tmp/candidate/surreal-native-quota.linux-amd64.tgz" | sha256sum -c -
