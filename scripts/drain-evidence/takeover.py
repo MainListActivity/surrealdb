@@ -40,7 +40,7 @@ def locks():
         if l.startswith("key: "): key = l[5:].strip()
         elif "lock cf value" in l: keys.append(unescape(key))
     starts = sorted(bytes.fromhex(r.get("start_key") or "") for r in json.loads(urllib.request.urlopen("http://127.0.0.1:2379/pd/api/v1/regions", timeout=20).read())["regions"])
-    if not keys and "ilure" in open("/tmp/ctl.err").read(): return {"锁": -1, "错误": open("/tmp/ctl.err").read()[-200:]}
+    if not keys and (key is None or "ilure" in open("/tmp/ctl.err").read()): return {"锁": -1, "错误": open("/tmp/ctl.err").read()[-200:]}
     return {"锁": len(keys), "涉及分区": len({bisect.bisect_right(starts, k[1:]) for k in keys}), "总分区": len(starts)}
 
 BIN = {"first": sys.argv[1], "second": sys.argv[2]}; ROUNDS = int(sys.argv[3]); FIRST, SECOND = "first", "second"; live = {}
@@ -109,6 +109,15 @@ for n in range(ROUNDS):
     got = check(SECOND); time.sleep(2); left = LOCKS()
     held_total += held.get("锁", 0); ok = not (got["丢失"] or got["半截"] or got["索引不符"] or any(got["计数差"])); fails += not ok
     out("轮", n=n, 方式="后者停机状态启动" if cold else "两者同时在线", 强杀时留下的锁=held, 核对=got, 接手后的写入={k: v for k, v in why2.items()}, 接手并核对后剩余的锁=left, 通过=ok)
-time.sleep(70); out("总计", 先写=sys.argv[1][-12:], 接手=sys.argv[2][-12:], 轮数=ROUNDS, 不通过=fails, 累计留下的锁=held_total, 清理一轮后剩余=LOCKS(), 最终核对=check(SECOND))
-
-sys.exit(bool(fails))
+# Default GC lifetime is ten minutes. Observe the next cleanup pass too.
+began = time.monotonic()
+for mark in (70, 650, 730, 850):
+    time.sleep(max(0, mark - (time.monotonic() - began)))
+    left = LOCKS()
+    out("after-failover", seconds=mark, remaining=left)
+    if left["锁"] == 0:
+        break
+got = check(SECOND)
+out("总计", 轮数=ROUNDS, 不通过=fails, 清理后剩余=left, 最终核对=got)
+assert held_total > 0 and not fails and left["锁"] == 0
+assert got["已确认"] and not (got["丢失"] or got["半截"] or got["索引不符"] or any(got["计数差"]))
