@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with: { name: cli-${{ matrix.arch }}, path: "${{ runner.temp }}", run-id: 51890714865, github-token: "${{ github.token }}" }
+        with: { name: "cli-${{ matrix.arch }}", path: "${{ runner.temp }}", run-id: 51890714865, github-token: "${{ github.token }}" }
       - run: |
           cd "$RUNNER_TEMP"; mkdir new; tar -xzf surreal-native-quota.linux-${{ matrix.arch }}.tgz -C new; new/surreal version | grep -F ed008867b490
       - run: |
