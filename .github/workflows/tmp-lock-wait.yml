@@ -1,47 +1,58 @@
-name: Package configuration comparison
-on:
-  push:
-    branches: [codex/check-stop-dual]
-permissions:
-  contents: read
-  actions: read
+name: Trial provisioning checks
+on: { push: { branches: [codex/check-trial-tikv] } }
+permissions: { contents: read, actions: read }
 jobs:
-  verify:
+  trial:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3]
     env:
-      CANDIDATE: ed008867b490ddb03246bc8301bf582e065875d6
-      SURREAL_TIKV_ASYNC_COMMIT: 'false'
-      SURREAL_QUOTA_WRITE_FENCE_DRAIN: 'true'
-      SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: '167772160'
-      SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: '16777216'
-      SURREAL_TIKV_MUTATION_SIZE_LIMIT: '16777216'
+      SURREAL_TIKV_ASYNC_COMMIT: "false"
+      SURREAL_QUOTA_WRITE_FENCE_DRAIN: "true"
+      SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: "167772160"
+      SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216"
+      SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with: { persist-credentials: false, repository: MainListActivity/surreal_ck, ref: fc283f0fa2cf83076dec07f302d07d249f096d2b }
+        with: { persist-credentials: false, repository: MainListActivity/surreal_ck, ref: 69cbba6ee9d91bafcf8af0c6e06abff2d01cc578 }
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with: { name: cli-amd64, path: /tmp/candidate, run-id: 51890714865, github-token: "${{ github.token }}" }
-      - name: Check compiled features
-        run: |
-          sha256sum /tmp/candidate/*.tgz
-          python3 - <<'PYTHON'
-          import os, runpy, pathlib
-          verify = runpy.run_path('scripts/drill/sck-candidate-verify.py')
-          assert verify['check_runtime'](pathlib.Path('/tmp/candidate'), {'capability':{'release':'4.0.1-native-quota.6','git_sha':os.environ['CANDIDATE']}})
-          PYTHON
-      - name: Fetch pinned drill binaries
-        if: success() || failure()
-        run: |
-          mkdir /tmp/tikv-bin /tmp/v6 /tmp/v7
-          curl -fsSL --proto '=https' -o /tmp/v6.tgz https://github.com/MainListActivity/surreal_ck/releases/download/native-quota-runtime-1449c04c16f7/surreal-native-quota.linux-amd64.tgz
-          echo "acd633c522640d4868e35e1aca82529b6fcd4100e19fe989dc109467fcf46fc4  /tmp/v6.tgz" | sha256sum -c -
-          tar -xzf /tmp/v6.tgz -C /tmp/v6
-          tar -xzf /tmp/candidate/surreal-native-quota.linux-amd64.tgz -C /tmp/v7
-          /tmp/v6/surreal version | grep 1449c04c16f7
-          /tmp/v7/surreal version | grep ed008867b490
+      - run: |
+          set -euo pipefail
           echo "ff235a2bb9d5bae55209f0117c5a9c6a465d295e970594da365dce6f9873f72a  /tmp/candidate/surreal-native-quota.linux-amd64.tgz" | sha256sum -c -
-          python3 - <<'PYTHON'
-          import runpy
-          verify = runpy.run_path('scripts/drill/sck-candidate-verify.py')
-          assert verify['check_new_config']('/tmp/v7/surreal','/tmp/v6/surreal','/dev/null')
-          PYTHON
+          tar -xzf /tmp/candidate/surreal-native-quota.linux-amd64.tgz -C /tmp/candidate
+          /tmp/candidate/surreal version | grep -F ed008867b490
+          echo "FORK=/tmp/candidate/surreal" >> "$GITHUB_ENV"
+          corepack enable && corepack prepare pnpm@10.32.1 --activate
+          mkdir "$RUNNER_TEMP/bun"
+          pnpm --dir "$RUNNER_TEMP/bun" add --ignore-scripts @oven/bun-linux-x64@1.3.11
+          export PATH="$RUNNER_TEMP/bun/node_modules/@oven/bun-linux-x64/bin:$PATH"
+          echo "$RUNNER_TEMP/bun/node_modules/@oven/bun-linux-x64/bin" >> "$GITHUB_PATH"
+          bun --version
+          pnpm install --frozen-lockfile
+          curl -sfL -o /tmp/pd.tgz https://tiup-mirrors.pingcap.com/pd-v8.5.0-linux-amd64.tar.gz
+          echo "40069970172f0aa14e655a2d5af09aae79c0688fedc47abdae84d7fd9ec34903  /tmp/pd.tgz" | sha256sum -c -
+          curl -sfL -o /tmp/tikv.tgz https://tiup-mirrors.pingcap.com/tikv-v8.5.0-linux-amd64.tar.gz
+          echo "bc1266b5a5a82dea39c75f93f84b2d5118b73ad5a82a3f43a370e9f4264257eb  /tmp/tikv.tgz" | sha256sum -c -
+          tar -xzf /tmp/pd.tgz -C /tmp pd-server; tar -xzf /tmp/tikv.tgz -C /tmp tikv-server
+      - run: |
+          set +e; bad=0; cd server
+          printf '[storage]\nreserve-space = "0MB"\n[storage.block-cache]\ncapacity = "1GB"\n[rocksdb]\nmax-open-files = 1024\n[raftdb]\nmax-open-files = 1024\n' > /tmp/tikv.toml
+          for n in ${{ matrix.round }}; do
+            d=$(mktemp -d); ulimit -n 65536
+            /tmp/pd-server --name=pd1 --data-dir=$d/pd --client-urls=http://127.0.0.1:2379 --peer-urls=http://127.0.0.1:2380 --initial-cluster=pd1=http://127.0.0.1:2380 > $d/pd.log 2>&1 & pd=$!
+            sleep 3
+            /tmp/tikv-server --pd-endpoints=127.0.0.1:2379 --addr=127.0.0.1:20160 --data-dir=$d/tikv --config=/tmp/tikv.toml > $d/tikv.log 2>&1 & kv=$!
+            for i in $(seq 1 60); do curl -fsS http://127.0.0.1:2379/pd/api/v1/stores 2>/dev/null | grep -q '"state_name": *"Up"' && break; sleep 1; done; sleep 3
+            curl -fsS http://127.0.0.1:2379/pd/api/v1/stores 2>/dev/null | grep -q '"state_name": *"Up"' || { echo "NO STORE"; tail -5 $d/tikv.log; exit 1; }
+            echo "ROUND $n store: $(curl -fsS http://127.0.0.1:2379/pd/api/v1/stores | grep -E 'state_name|"version"' | tr -d '\n')"
+            SURREAL_BINARY="$FORK" SURREAL_PRO_TRIAL_TEST_DATASTORE=tikv://127.0.0.1:2379 bun test ./src/workspaces/pro-trial.integration.test.ts -t "续跑满|归属失效|冲突耗尽|冲突后清理|强制结束" --preload ./test/setup-env.ts --timeout 400000 >"$d/result" 2>&1 || bad=1
+            cat "$d/result"
+            grep -Eq "^ +5 pass" "$d/result" && grep -Eq "^ +0 fail" "$d/result" && test "$(grep -c 'trial-test' "$d/result")" = 2 || bad=1
+            echo "ROUND $n regions: $(curl -fsS http://127.0.0.1:2379/pd/api/v1/stores | grep -E 'region_count|used_size' | tr -d '\n')"
+            kill $kv $pd; wait $kv $pd
+          done
+          exit $bad
