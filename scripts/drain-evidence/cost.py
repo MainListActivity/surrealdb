@@ -16,4 +16,8 @@ s = s[:i] + '''  const cpu = async () => { const f = (await readFile(`/proc/${ch
   await load("JSON 请求 100KB", "/api/feedback", 3000, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rows: Array.from({ length: 1000 }, (_, i) => ({ i, text: "内容".repeat(12) })) }) });
 ''' + s[j:]
 s = s.replace("await db.query(fixtureSql).collect();", 'if (process.env.FIXTURE === "old") await db.query(fixtureSql).collect();')
+assert "    MASTRA_TELEMETRY_DISABLED" in s
+s = s.replace('    MASTRA_TELEMETRY_DISABLED: "1",', '    MASTRA_TELEMETRY_DISABLED: "1", BUN_JSC_useDFGJIT: process.env.BUN_JSC_useDFGJIT ?? "1",')
+s = s.replace("input.durationMs + 30_000", "input.durationMs + 600_000")
+s = s.replace('  console.log(JSON.stringify({ case: "启动到可用', '  console.log((await readFile(`/proc/${child.pid}/environ`, "utf8")).split("\\0").filter((x) => x.startsWith("BUN_JSC")).join());\n  console.log(JSON.stringify({ case: "启动到可用')
 open(p, "w").write(s)

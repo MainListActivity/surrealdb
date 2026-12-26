@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix: { part: [server, suite] }
+      matrix: { part: [server] }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
@@ -29,7 +29,7 @@ jobs:
           BUN_JSC_useDFGJIT=0 bun -e 'const j=require("bun:jsc"); function f(a){let s=0;for(let i=0;i<300;i++)s+=i%a;return s}; for(let i=0;i<20000;i++)f(i%7+1); console.log("off", j.numberOfDFGCompiles(f))'
           for k in 1 2 3; do for m in 1 0; do export BUN_JSC_useDFGJIT=$m; echo "== DFG=$m rep=$k"
             (cd server; bun export-cost.ts)
-            bun --no-env-file server/scripts/bench-startup-memory.ts --sizes 30 --duration-ms 90000 --binary /tmp/v/surreal --output /tmp/out-$m-$k 2>&1 | grep -E '"case"|rror' | cut -c1-300
+            bun --no-env-file server/scripts/bench-startup-memory.ts --sizes 10 --duration-ms 90000 --binary /tmp/v/surreal --output /tmp/out-$m-$k 2>&1 | grep -E '"case"|rror|BUN_JSC' | cut -c1-300
             [ $k != 1 ] || grep -hv memory-profile /tmp/out-$m-$k/*.log | cut -c1-200 | sed -E 's/[0-9]+/N/g' | sort | uniq -c | sort -rn | head -12
           done; done
       - if: matrix.part == 'suite'
