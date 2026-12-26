@@ -28,6 +28,9 @@ const shapes: Record<string, { body: string; begin: string; commit: string; writ
 let batch = 0; const only = process.argv[4]?.split(",").map(Number);
 for (const [i, [shape, { body, writers, begin, commit }]] of Object.entries(shapes).entries()) {
   if (only && !only.includes(i)) continue;
+  await exercise(shape,body,writers,begin,commit);
+}
+async function exercise(shape: string, body: string, writers: number, begin: string, commit: string): Promise<void> {
   await db.query("UPSERT type::record('tally', $shape) SET n = 0;", { shape }).collect();
   const took: number[] = [], done: string[] = [], failed: Record<string, number> = {}, lost: string[] = [];
   for (let r = 0; r < rounds; r++) {

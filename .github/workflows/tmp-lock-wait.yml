@@ -1,7 +1,7 @@
 name: Candidate receipt comparison
 on:
   push:
-    branches: [codex/check-stop-jit]
+    branches: [codex/check-stop-reconciliation]
 permissions:
   contents: read
   actions: read
@@ -61,7 +61,9 @@ jobs:
           import json,urllib.request
           lines=[json.loads(l) for l in open('/tmp/results.jsonl')]
           assert len(lines)==5200 and len(set(v['op'] for v in lines))==5200
+          assert len(set(v['shape'] for v in lines))==5
           for shape in set(v['shape'] for v in lines):
+              assert sum(v['shape']==shape for v in lines)==(2000 if '投票' in shape else 800)
               expected={v['op'] for v in lines if v['shape']==shape and v['ok']}
               sql="SELECT VALUE n FROM ONLY type::record('tally', "+json.dumps(shape,ensure_ascii=False)+"); SELECT VALUE op FROM receipt WHERE shape = "+json.dumps(shape,ensure_ascii=False)+";"
               req=urllib.request.Request("http://127.0.0.1:8000/sql",data=sql.encode(),headers={"Authorization":"Basic cm9vdDpyb290","surreal-ns":"app","surreal-db":"app","Accept":"application/json"})
@@ -69,5 +71,40 @@ jobs:
               print(shape,len(expected),a["result"],len(b["result"]),len(expected-set(b["result"])),len(set(b["result"])-expected))
               assert expected==set(b["result"]) and a["result"]==len(expected)==len(b["result"])
           PY
+      - if: always()
+        run: bash scripts/native-quota/disposable_tikv_ci.sh stop
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 175
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - {tiny: 'yes', what: 'clean.py v7 24 v6'}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with: { name: cli-amd64, path: "${{ runner.temp }}/v7art", run-id: 51890714865, github-token: "${{ github.token }}" }
+      - run: |
+          cd "$RUNNER_TEMP"; mkdir v5 v6 v7; R=https://github.com/MainListActivity/surreal_ck/releases/download
+          curl -fsSL --proto '=https' -o v6.tgz $R/native-quota-runtime-1449c04c16f7/surreal-native-quota.linux-amd64.tgz
+          echo "acd633c522640d4868e35e1aca82529b6fcd4100e19fe989dc109467fcf46fc4  v6.tgz" | sha256sum -c -
+          tar -xzf v6.tgz -C v6; tar -xzf v7art/surreal-native-quota.linux-amd64.tgz -C v7; v7/surreal version | grep -F ed008867b490; "${{ matrix.bin || 'v7' }}/surreal" version
+      - run: |
+          sed -i 's/^\([[:space:]]*\)\[raftstore\]$/&\nraft-entry-max-size = "32MB"\nsplit-region-check-tick-interval = "1s"/' scripts/native-quota/disposable_tikv_ci.sh
+          case '${{ matrix.tiny }}' in yes|1) sed -i 's/^\[storage\]$/[coprocessor]\nregion-max-size = "2MB"\nregion-split-size = "1MB"\nregion-max-keys = 4000\nregion-split-keys = 2000\n[storage]/' scripts/native-quota/disposable_tikv_ci.sh;; 16) sed -i 's/^\[storage\]$/[coprocessor]\nregion-max-size = "32MB"\nregion-split-size = "16MB"\n[storage]/' scripts/native-quota/disposable_tikv_ci.sh;; esac
+          sed -i '/tikv-$i"/s/docker run --rm -d/docker run -d/; s/^memory-usage-limit = "768MB"/memory-usage-limit = "2GB"/' scripts/native-quota/disposable_tikv_ci.sh
+          bash scripts/native-quota/disposable_tikv_ci.sh start
+      - env:
+          SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216"
+          SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: "167772160"
+          SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216"
+          SURREAL_TIKV_ASYNC_COMMIT: 'false'
+          SURREAL_QUOTA_WRITE_FENCE_DRAIN: "true"
+        run: |
+          set -- ${{ matrix.what }}; s=$1; shift; args=(); for x in "$@"; do case $x in v*) args+=("$RUNNER_TEMP/$x/surreal");; *) args+=("$x");; esac; done
+          python3 -B "scripts/drain-evidence/$s" "${args[@]}"
       - if: always()
         run: bash scripts/native-quota/disposable_tikv_ci.sh stop
