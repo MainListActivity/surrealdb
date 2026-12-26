@@ -48,6 +48,8 @@ jobs:
         if: success() || failure()
         run: |
           sed -i 's/--pd-endpoints=http:../--pd=/g;s/; DEFINE DB IF NOT EXISTS drill.d;/;/' scripts/drill/sck-dual-node-drill.py
+          printf '[rocksdb]\nmax-open-files = 2048\n[raftdb]\nmax-open-files = 2048\n' > /tmp/drill.toml
+          sed -i 's|^        args.tikv_bin,$|        args.tikv_bin, "--config=/tmp/drill.toml",|' scripts/drill/sck-dual-node-drill.py
           drill() { python3 scripts/drill/sck-dual-node-drill.py "$@"; }
           trap 'tail -n 6 /tmp/sck-dual-drill/*.log | cut -c1-250; drill down' EXIT
           for pair in 'v6 v7' 'v7 v6'; do
