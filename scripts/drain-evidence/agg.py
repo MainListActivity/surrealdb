@@ -16,7 +16,26 @@ class S:
         raise SystemExit("not ready")
     def q(self, t, timeout=120, scope=True):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
-        try: c.request("POST", "/sql", t.encode(), H if scope else {k: v for k, v in H.items() if not k.startswith("surreal-")}); return json.loads(c.getresponse().read())
+        try: c.request("POST", "/sql", t.encode(), H if scope else {k: v for k, v in H.items() if not k.startswith("surreal-")})
+        except Exception:
+            c.close()
+            raise
+        try:
+            r = c.getresponse()
+            if t != "SELECT * FROM ent_t;": return json.loads(r.read())
+            buf = b""
+            count = 0
+            start = b""
+            while chunk := r.read(1024*1024):
+                if not start: start = chunk[:200]
+                buf += chunk
+                prefix, _, buf = buf.rpartition(b",")
+                if not prefix:
+                    buf = chunk if not buf else buf
+                count += prefix.count(b'"id":')
+            count += buf.count(b'"id":')
+            assert r.status == 200 and count == ROWS and b'"OK"' in (start + buf) and buf.endswith(b'}]'), (r.status, count, buf[-100:])
+            return [{"status": "OK"}]
         finally: c.close()
     def rss(self):
         try: return int(next(l for l in open(f"/proc/{self.p.pid}/status") if l.startswith("VmRSS")).split()[1]) // 1024
@@ -64,5 +83,6 @@ def run(name, sql, n):
     time.sleep(10); after = s.rss(); halt.set(); [x.join() for x in w]; alive = s.p.poll() is None
     out("查询", 名称=name, 同时=n, 结果=res, 起始MB=base, 峰值MB=peak[0], 结束10秒后MB=after, 进程还在=alive, 旁人请求=other[0], 旁人失败=other[1], 旁人最长秒=round(other[2], 1))
     if alive: s.stop()
+    assert alive and other[1] == 0 and len(res) == n and all(x[0]=="OK" for x in res)
 for n in ((1, 2) if ROWS == 77000 else (1, 4)):
     for k, v in Q.items(): run(k, v, n)
