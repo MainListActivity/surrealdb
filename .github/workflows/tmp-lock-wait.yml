@@ -39,20 +39,17 @@ jobs:
           tar -xzf /tmp/candidate/surreal-native-quota.linux-amd64.tgz -C /tmp/v7
           /tmp/v6/surreal version | grep 1449c04c16f7
           /tmp/v7/surreal version | grep ed008867b490
-          copy_bin() {
-            local cid
-            cid=$(docker create "pingcap/$1@sha256:$2")
-            docker cp "$cid:/$1-server" /tmp/tikv-bin/
-            docker rm "$cid"
-          }
-          copy_bin pd c26dbbaaf95f2d5e15402f40f829f8dc26f5b2a39d8d90d74c30a9de7689521b
-          copy_bin tikv 8d0b99d78b9b6fe5a9389d3680835386a3afb572168fc87bf7ddb27ab1359919
+          curl -sfL -o /tmp/pd.tgz https://tiup-mirrors.pingcap.com/pd-v8.5.0-linux-amd64.tar.gz
+          echo "40069970172f0aa14e655a2d5af09aae79c0688fedc47abdae84d7fd9ec34903  /tmp/pd.tgz" | sha256sum -c -
+          curl -sfL -o /tmp/tikv.tgz https://tiup-mirrors.pingcap.com/tikv-v8.5.0-linux-amd64.tar.gz
+          echo "bc1266b5a5a82dea39c75f93f84b2d5118b73ad5a82a3f43a370e9f4264257eb  /tmp/tikv.tgz" | sha256sum -c -
+          tar -xzf /tmp/pd.tgz -C /tmp/tikv-bin pd-server; tar -xzf /tmp/tikv.tgz -C /tmp/tikv-bin tikv-server
       - name: Exercise upgrade and rollback
         if: success() || failure()
         run: |
-          sed -i 's/--pd-endpoints=/--pd=/g;s/; DEFINE DB IF NOT EXISTS drill.d;/;/' scripts/drill/sck-dual-node-drill.py
+          sed -i 's/--pd-endpoints=http:../--pd=/g;s/; DEFINE DB IF NOT EXISTS drill.d;/;/' scripts/drill/sck-dual-node-drill.py
           drill() { python3 scripts/drill/sck-dual-node-drill.py "$@"; }
-          trap 'drill down' EXIT
+          trap 'tail -n 6 /tmp/sck-dual-drill/*.log | cut -c1-250; drill down' EXIT
           for pair in 'v6 v7' 'v7 v6'; do
             set -- $pair
             drill up --bin-a /tmp/$1/surreal --bin-b /tmp/$2/surreal
