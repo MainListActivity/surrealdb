@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use chrono::Utc;
 use futures::FutureExt;
 #[cfg(feature = "kv-mem")]
@@ -82,8 +82,10 @@ async fn new_distributed_index_test_ds() -> Result<(Arc<Datastore>, Datastore, S
 }
 
 async fn execute_all(ds: &Datastore, session: &Session, sql: &str) -> Result<()> {
-	for result in ds.execute(sql, session, None).await? {
-		result.result?;
+	let started = Instant::now();
+	let detail = || format!("index test statement after {:?}: {sql}", started.elapsed());
+	for result in ds.execute(sql, session, None).await.with_context(detail)? {
+		result.result.with_context(detail)?;
 	}
 	Ok(())
 }
