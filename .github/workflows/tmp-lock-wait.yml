@@ -1,0 +1,67 @@
+name: Application integration comparison
+on: { push: { branches: [codex/integration-compare-8] } }
+permissions: { contents: read, actions: read }
+jobs:
+  trial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {build: ed008867b490, run: 51890714865, digest: ff235a2bb9d5bae55209f0117c5a9c6a465d295e970594da365dce6f9873f72a}
+          - {build: aa0353d1438c, run: 51963563635, digest: 13f163a9890ddcfab442f810f3016377d90eb289c91a2b193dfdc2777a6b0624}
+    env:
+      SURREAL_TIKV_ASYNC_COMMIT: "false"
+      SURREAL_QUOTA_WRITE_FENCE_DRAIN: "true"
+      SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: "167772160"
+      SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: "16777216"
+      SURREAL_TIKV_MUTATION_SIZE_LIMIT: "16777216"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: { persist-credentials: false, repository: MainListActivity/surreal_ck, ref: 98529ea3e0811e7e91f02264e2031c1e30498d9a }
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with: { name: cli-amd64, path: /tmp/candidate, run-id: ${{ matrix.run }}, github-token: "${{ github.token }}" }
+      - run: |
+          set -euo pipefail
+          echo "${{ matrix.digest }}  /tmp/candidate/surreal-native-quota.linux-amd64.tgz" | sha256sum -c -
+          tar -xzf /tmp/candidate/surreal-native-quota.linux-amd64.tgz -C /tmp/candidate
+          /tmp/candidate/surreal version | grep -F ${{ matrix.build }}
+          echo "FORK=/tmp/candidate/surreal" >> "$GITHUB_ENV"
+          corepack enable && corepack prepare pnpm@10.32.1 --activate
+          mkdir "$RUNNER_TEMP/bun"
+          pnpm --dir "$RUNNER_TEMP/bun" add --ignore-scripts @oven/bun-linux-x64@1.3.11
+          export PATH="$RUNNER_TEMP/bun/node_modules/@oven/bun-linux-x64/bin:$PATH"
+          echo "$RUNNER_TEMP/bun/node_modules/@oven/bun-linux-x64/bin" >> "$GITHUB_PATH"
+          bun --version
+          pnpm install --frozen-lockfile
+          curl -sfL -o /tmp/pd.tgz https://tiup-mirrors.pingcap.com/pd-v8.5.0-linux-amd64.tar.gz
+          echo "40069970172f0aa14e655a2d5af09aae79c0688fedc47abdae84d7fd9ec34903  /tmp/pd.tgz" | sha256sum -c -
+          curl -sfL -o /tmp/tikv.tgz https://tiup-mirrors.pingcap.com/tikv-v8.5.0-linux-amd64.tar.gz
+          echo "bc1266b5a5a82dea39c75f93f84b2d5118b73ad5a82a3f43a370e9f4264257eb  /tmp/tikv.tgz" | sha256sum -c -
+          tar -xzf /tmp/pd.tgz -C /tmp pd-server; tar -xzf /tmp/tikv.tgz -C /tmp tikv-server
+      - run: |
+          set +e; bad=0; cd server
+          printf '[storage]\nreserve-space = "0MB"\n[storage.block-cache]\ncapacity = "1GB"\n[rocksdb]\nmax-open-files = 1024\n[raftdb]\nmax-open-files = 1024\n' > /tmp/tikv.toml
+          for n in 1; do
+            d=$(mktemp -d); ulimit -n 65536
+            /tmp/pd-server --name=pd1 --data-dir=$d/pd --client-urls=http://127.0.0.1:2379 --peer-urls=http://127.0.0.1:2380 --initial-cluster=pd1=http://127.0.0.1:2380 > $d/pd.log 2>&1 & pd=$!
+            sleep 3
+            /tmp/tikv-server --pd-endpoints=127.0.0.1:2379 --addr=127.0.0.1:20160 --data-dir=$d/tikv --config=/tmp/tikv.toml > $d/tikv.log 2>&1 & kv=$!
+            for i in $(seq 1 60); do curl -fsS http://127.0.0.1:2379/pd/api/v1/stores 2>/dev/null | grep -q '"state_name": *"Up"' && break; sleep 1; done; sleep 3
+            curl -fsS http://127.0.0.1:2379/pd/api/v1/stores 2>/dev/null | grep -q '"state_name": *"Up"' || { echo "NO STORE"; tail -5 $d/tikv.log; exit 1; }
+            echo "ROUND $n store: $(curl -fsS http://127.0.0.1:2379/pd/api/v1/stores | grep -E 'state_name|"version"' | tr -d '\n')"
+            set -e
+            "$FORK" start --no-banner --log warn --user root --pass root --bind 127.0.0.1:18099 --allow-all tikv://127.0.0.1:2379 > "$d/db.log" 2>&1 & pid=$!
+            trap 'kill "$pid" "$kv" "$pd" || true' EXIT
+            for i in $(seq 1 60); do curl -fsS http://127.0.0.1:18099/ready 2>/dev/null && break; sleep 1; done
+            curl -fsS http://127.0.0.1:18099/ready
+            test "$SURREAL_QUOTA_WRITE_FENCE_DRAIN" = true
+            sed -i 's/}, 30_000);/}, 300_000);/g' src/billing/paddle-webhook.integration.test.ts
+            sed -i 's/await revokeChargebackEntitlements(tx, new StringRecordId(String(revoked.workspace)), revoked.event);/try { await revokeChargebackEntitlements(tx, new StringRecordId(String(revoked.workspace)), revoked.event); console.log("application operation completed"); } catch (e) { console.error("operation result", String(e).slice(0,350)); throw e; }/' src/billing/paddle-store.ts
+            RUN_LOCAL_SURREALDB_TESTS=1 LOCAL_SURREAL_URL=ws://127.0.0.1:18099/rpc bun test ./src/billing/paddle-webhook.integration.test.ts -t '拒付先送达' --preload ./test/setup-env.ts --timeout 400000 >"$d/result" 2>&1 || bad=1
+            grep -E 'operation result|application operation| pass$| fail$|error:|\(fail\)|\(pass\)' "$d/result" |cut -c1-400 || true
+            if grep -Fq 'quota policy changes with a write drain must run outside a write transaction' "$d/result"; then echo "MATCHED"; exit 0; fi
+            grep -q 'application operation completed' "$d/result" && grep -q '1 pass' "$d/result" || exit 1
+          done
+          exit $bad
