@@ -4181,17 +4181,12 @@ impl Datastore {
 		};
 		if shared {
 			let live = self.transaction_factory.live_writes();
-			let since = live.advance();
-			let deadline = Instant::now() + NODE_DELETE_TIMEOUT;
-			while !live.ended_since(since) && Instant::now() < deadline {
-				sleep(Duration::from_millis(10)).await;
-			}
-			// Once every write has ended, this node answers every barrier, so no build waits out
-			// the liveness window for a node that left cleanly.
-			if live.ended_since(since)
-				&& let Err(err) = self.retire_write_barrier_answer().await
-			{
-				warn!(target: TARGET, "Could not answer the write barrier on shutdown: {err}");
+			if live.drain_for_shutdown(NODE_DELETE_TIMEOUT).await {
+				if let Err(err) = self.retire_write_barrier_answer().await {
+					warn!(target: TARGET, "Could not answer the write barrier on shutdown: {err}");
+				}
+			} else {
+				warn!(target: TARGET, "Writes remain unsettled on shutdown; leaving the write barrier unanswered");
 			}
 		}
 		// Archive this datastore in the cluster, but don't let a blocked

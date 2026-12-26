@@ -462,7 +462,25 @@ mod tikv {
 		setup(&ds).await;
 		all_contracts(Arc::clone(&ds)).await;
 		timeout_fail_closed_contract(Arc::clone(&ds)).await;
-		second_writer_invalidates_contract(ds).await;
+		second_writer_invalidates_contract(Arc::clone(&ds)).await;
+
+		// Shutdown has no finality probe. A hold left by an unknown commit
+		// must survive shutdown without consuming the 60s node timeout.
+		let live = ds.live_writes_for_test();
+		let (epoch, shard) = live.hold_commit_for_test();
+		live.hold_commit_until_proven(
+			epoch,
+			shard,
+			b"shutdown-primary".to_vec(),
+			Duration::from_secs(30),
+		);
+		live.release_commit_for_test(epoch, shard);
+		tokio::time::timeout(Duration::from_secs(30), ds.shutdown())
+			.await
+			.expect("shutdown exceeded the service stop budget")
+			.unwrap();
+		assert!(!live.ended_since(epoch));
+		assert!(!live.quiesce_drained(epoch));
 	}
 
 	/// The barrier covers one datastore's commits; a second writer joining the

@@ -1693,6 +1693,8 @@ impl PassedWaits {
 struct EpochCounts {
 	open: usize,
 	committing: usize,
+	/// Subset of committing held solely for proof, with no driver still running.
+	awaiting_proof: usize,
 }
 
 /// How many shards [`LiveWrites`] counts its transactions in.
@@ -1864,7 +1866,12 @@ impl LiveWrites {
 		key: Vec<u8>,
 		ttl: std::time::Duration,
 	) {
-		self.counts(shard).lock().entry(epoch).or_default().committing += 1;
+		{
+			let mut epochs = self.counts(shard).lock();
+			let counts = epochs.entry(epoch).or_default();
+			counts.committing += 1;
+			counts.awaiting_proof += 1;
+		}
 		let not_before_nanos =
 			Self::monotonic_nanos() + ttl.as_nanos().min(u64::MAX as u128) as u64;
 		self.pending_finality.lock().push(PendingFinality {
@@ -1898,7 +1905,11 @@ impl LiveWrites {
 				.map(|position| pending.remove(position))
 		};
 		if let Some(found) = found {
-			self.end_commit(found.epoch, found.shard);
+			let mut epochs = self.counts(found.shard).lock();
+			let counts = epochs.get_mut(&found.epoch).expect("a finality hold pins its epoch");
+			counts.awaiting_proof -= 1;
+			counts.committing -= 1;
+			self.forget_if_settled(&mut epochs, found.epoch);
 		}
 	}
 
@@ -1990,6 +2001,25 @@ impl LiveWrites {
 		self.epochs.iter().all(|shard| {
 			shard.0.lock().range(..=since).all(|(epoch, counts)| ended(*epoch, counts))
 		})
+	}
+
+	/// After closing write admission, wait for local drivers to finish. Only a
+	/// finality probe can release an unknown outcome, and shutdown runs none.
+	/// Return false in that case: leave the barrier unanswered so peers apply
+	/// the full liveness window even after this node is archived.
+	pub async fn drain_for_shutdown(&self, bound: std::time::Duration) -> bool {
+		let since = self.advance();
+		let deadline = common::time::Instant::now() + bound;
+		loop {
+			let fence = self.fence.load(Ordering::SeqCst);
+			if self.all_through(since, |epoch, counts| {
+				counts.committing == counts.awaiting_proof && (counts.open == 0 || epoch < fence)
+			}) || common::time::Instant::now() >= deadline
+			{
+				return self.ended_since(since);
+			}
+			common::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
 	}
 
 	/// Whether every write transaction counted into `since` or an earlier epoch has ended, or, for
@@ -2484,6 +2514,37 @@ mod tests {
 
 	/// The shard the tests count their transactions in.
 	const S: LiveShard = LiveShard(0);
+
+	#[tokio::test]
+	async fn shutdown_waits_for_drivers_but_never_acknowledges_unproven_writes() {
+		use std::time::Duration;
+
+		let live = LiveWrites::default();
+		let (epoch, shard) = live.hold_commit_for_test();
+		for key in [b"a", b"b"] {
+			live.hold_commit_until_proven(epoch, shard, key.to_vec(), ABANDONED_COMMIT_SETTLE);
+		}
+		let drain = live.drain_for_shutdown(Duration::from_secs(60));
+		tokio::pin!(drain);
+		assert!(common::time::timeout(Duration::from_millis(50), &mut drain).await.is_err());
+		live.release_commit_for_test(epoch, shard);
+		assert!(!common::time::timeout(Duration::from_secs(1), drain).await.unwrap());
+		assert!(!live.ended_since(epoch));
+		assert!(!live.quiesce_drained(epoch));
+		live.prove_finality(b"a");
+		assert!(!live.commits_settled(epoch));
+		live.prove_finality(b"b");
+		assert!(live.drain_for_shutdown(Duration::ZERO).await);
+	}
+
+	#[tokio::test]
+	async fn shutdown_cannot_retire_an_open_write_on_timeout() {
+		let live = LiveWrites::default();
+		let epoch = live.open(S);
+		assert!(!live.drain_for_shutdown(std::time::Duration::ZERO).await);
+		live.close(epoch, S);
+		assert!(live.drain_for_shutdown(std::time::Duration::ZERO).await);
+	}
 
 	fn named(name: &str) -> surrealdb_expr::val::TableName {
 		surrealdb_expr::val::TableName::from(name)
