@@ -61,15 +61,20 @@ with tempfile.TemporaryDirectory() as tmp:
                 print(db, q.split()[0:2])
                 query(src, db, q.replace("DBNAME", db))
         query(src, "beta", "DEFINE TABLE payload SCHEMALESS")
-        for i in range(4):
-            file = Path(tmp)/f"load{i}.surql"
-            file.write_text(f"CREATE payload:r{i} SET body='" + chr(97+i)*(5*1024*1024) + "' RETURN NONE;")
-            u.http_transfer(src, auth, "fixture", "beta", file, importing=True)
+        large = sys.argv[1] == "large"
+        n = 4 if large else 42
+        size = 5242880 if large else 524288
+        for i in range(n):
+            q = f"CREATE payload:r{i} SET body=string::repeat('ab', {size//2}) RETURN NONE;"
+            status = weekly.sql_query(src, *auth, q, ns="fixture", db="beta")[0]
+            if status["status"] != "OK":
+                raise RuntimeError(str(status["result"])[:360])
+        print("seeded", n, size)
         print(t.export_bundle(src, auth, path))
         expected = check(src, auth, path)
         print("origin", expected)
-        assert expected == dict(namespaces=1, databases=2, tables=3, rows=8, indexes=2, accesses=2, quotas=2)
-        if sys.argv[1] == "restore":
+        assert expected == dict(namespaces=1, databases=2, tables=3, rows=4+n, indexes=2, accesses=2, quotas=2)
+        if sys.argv[1] != "rollback":
             with start(v8, 19302, 3379) as dst:
                 args = SimpleNamespace(endpoint=src, user=auth[0], password=auth[1], scratch=Path(tmp),
                     inst_password=auth[1], trial_port=19302, prod_ports=[19301], tikv_tmpfs_mb=512)
