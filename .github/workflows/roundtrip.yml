@@ -5,7 +5,23 @@ on:
 permissions:
   contents: read
 jobs:
+  previous:
+    if: github.repository == 'MainListActivity/surrealdb' && github.ref == 'refs/heads/qa/roundtrip-v8-1228'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # GitHub draft asset access requires push permission. No checkout.
+    steps:
+      - name: Read and verify prior draft artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/MainListActivity/surrealdb/releases/assets/944870226 -H "Accept: application/octet-stream" > v7.tgz
+          echo 'ff235a2bb9d5bae55209f0117c5a9c6a465d295e970594da365dce6f9873f72a  v7.tgz'|sha256sum -c -
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with: {name: previous, path: v7.tgz, retention-days: 1}
   check:
+    needs: previous
+    if: always() && !cancelled()
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     strategy:
@@ -21,6 +37,9 @@ jobs:
           ref: 837dfb6f1ce552138aa773dc02b6c5735b8dc5f9
           path: app
           persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: matrix.mode == 'rollback'
+        with: {name: previous}
       - name: Verify runtime
         env:
           GH_TOKEN: ${{ github.token }}
@@ -30,12 +49,13 @@ jobs:
           echo '13f163a9890ddcfab442f810f3016377d90eb289c91a2b193dfdc2777a6b0624  v8.tgz'|sha256sum -c -
           tar xzf v8.tgz -C v8
           if [[ "${{ matrix.mode }}" == rollback ]]; then
-            gh api repos/MainListActivity/surrealdb/releases/assets/944870226 -H "Accept: application/octet-stream" > v7.tgz
             echo 'ff235a2bb9d5bae55209f0117c5a9c6a465d295e970594da365dce6f9873f72a  v7.tgz'|sha256sum -c -
             tar xzf v7.tgz -C v7
           fi
       - name: Exercise isolated clusters
         env:
+          SURREAL_VM_QUANTUM: '16'
+          SURREAL_EXPORT_BATCH_SIZE: '8'
           SURREAL_TIKV_ASYNC_COMMIT: 'false'
           SURREAL_TIKV_GRPC_MAX_DECODING_MESSAGE_SIZE: '167772160'
           SURREAL_TIKV_GRPC_MAX_ENCODING_MESSAGE_SIZE: '16777216'

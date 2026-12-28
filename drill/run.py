@@ -16,7 +16,7 @@ def start(sha, port=19301, pd=2379):
     ep = f"http://127.0.0.1:{port}"
     p = subprocess.Popen(["v8/surreal" if sha == v8 else "v7/surreal", "start",
         f"tikv://127.0.0.1:{pd}", "--bind", ep[7:], "--user", auth[0],
-        "--pass", auth[1], "--no-banner", "--log", "warn"])
+        "--pass", auth[1], "--no-defaults", "--no-banner", "--log", "warn"])
     try:
         assert weekly.wait_health(ep, timeout=55)
         t.check_server(ep, "tikv", sha)
