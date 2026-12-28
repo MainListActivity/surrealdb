@@ -62,7 +62,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 query(src, db, q.replace("DBNAME", db))
         query(src, "beta", "DEFINE TABLE payload SCHEMALESS")
         for i in range(4):
-            query(src, "beta", f"CREATE payload:r{i} SET body='" + chr(97+i)*(5*1024*1024) + "' RETURN NONE")
+            file = Path(tmp)/f"load{i}.surql"
+            file.write_text(f"CREATE payload:r{i} SET body='" + chr(97+i)*(5*1024*1024) + "' RETURN NONE;")
+            u.http_transfer(src, auth, "fixture", "beta", file, importing=True)
         print(t.export_bundle(src, auth, path))
         expected = check(src, auth, path)
         print("origin", expected)
