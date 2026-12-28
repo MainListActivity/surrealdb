@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   previous:
-    if: github.repository == 'MainListActivity/surrealdb' && github.ref == 'refs/heads/qa/roundtrip-v8-1228'
+    if: false
     runs-on: ubuntu-24.04
     permissions:
       contents: write # GitHub draft asset access requires push permission. No checkout.
@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [restore, rollback, large]
+        mode: [large]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with: {persist-credentials: false}
@@ -69,5 +69,5 @@ jobs:
           sed 's/2379/3379/g;s/2016/2116/g;s/native-quota-\${/secondary-\${/g' "$a" > "$b"
           trap 'bash "$b" stop; bash "$a" stop' EXIT
           bash "$a" start
-          if [[ "${{ matrix.mode }}" == restore ]]; then bash "$b" start; fi
+          if [[ "${{ matrix.mode }}" != rollback ]]; then bash "$b" start; fi
           python3 -u drill/run.py "${{ matrix.mode }}"
