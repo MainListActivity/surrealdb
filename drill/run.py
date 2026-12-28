@@ -64,8 +64,11 @@ with tempfile.TemporaryDirectory() as tmp:
         large = sys.argv[1] == "large"
         n = 4 if large else 42
         size = 5242880 if large else 524288
+        expr = "string::repeat('ab', 262144)"
+        if large:
+            expr = "[" + ",".join([expr]*10) + "]"
         for i in range(n):
-            q = f"CREATE payload:r{i} SET body=string::repeat('ab', {size//2}) RETURN NONE;"
+            q = f"CREATE payload:r{i} SET body={expr} RETURN NONE;"
             status = weekly.sql_query(src, *auth, q, ns="fixture", db="beta")[0]
             if status["status"] != "OK":
                 raise RuntimeError(str(status["result"])[:360])
