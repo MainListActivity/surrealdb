@@ -35,19 +35,13 @@ def query(ep, db, sql):
 def fill(ep):
     for db in dbs:
         query(ep, db, "CREATE item:c SET code='c'")
-        try:
-            query(ep, db, "CREATE item:dup SET code='c'")
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("unique")
+        rejected = weekly.sql_query(ep, *auth, "CREATE item:dup SET code='c'", ns="fixture", db=db)[0]
+        assert rejected["status"] == "ERR" and "by_code" in str(rejected["result"]), rejected["status"]
+        print(db, "rejection verified", "by_code")
         query(ep, db, "CREATE item:d SET code='d'")
-        try:
-            query(ep, db, "CREATE item:e SET code='e'")
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("limit")
+        rejected = weekly.sql_query(ep, *auth, "CREATE item:e SET code='e'", ns="fixture", db=db)[0]
+        assert rejected["status"] == "ERR" and "max_items" in str(rejected["result"]), rejected["status"]
+        print(db, "rejection verified", "max_items")
         read(ep, db)
 
 
@@ -66,10 +60,13 @@ with tempfile.TemporaryDirectory() as tmp:
             for q in Path("drill/seed.surql").read_text().splitlines():
                 print(db, q.split()[0:2])
                 query(src, db, q.replace("DBNAME", db))
+        query(src, "beta", "DEFINE TABLE payload SCHEMALESS")
+        for i in range(4):
+            query(src, "beta", f"CREATE payload:r{i} SET body='" + chr(97+i)*(5*1024*1024) + "' RETURN NONE")
         print(t.export_bundle(src, auth, path))
         expected = check(src, auth, path)
         print("origin", expected)
-        assert expected == dict(namespaces=1, databases=2, tables=2, rows=4, indexes=2, accesses=2, quotas=2)
+        assert expected == dict(namespaces=1, databases=2, tables=3, rows=8, indexes=2, accesses=2, quotas=2)
         if sys.argv[1] == "restore":
             with start(v8, 19302, 3379) as dst:
                 args = SimpleNamespace(endpoint=src, user=auth[0], password=auth[1], scratch=Path(tmp),
@@ -78,6 +75,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     with tempfile.TemporaryDirectory() as work:
                         result = weekly.trial_db(args, ns, db, meta["definition"], Path(work))
                         print("weekly", result)
+                        if db == "beta":
+                            assert result["bytes"] > 20*1024*1024
                         assert result["status"] == "ok" and result["content_verified"]
                 t.restore_bundle(dst, auth, path, allow_key_rotation=False)
                 actual = check(dst, auth, path)
